@@ -1,0 +1,2116 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Capture real TTY states before any command substitution redirects fd 1/2
+STDOUT_IS_TTY=0
+STDERR_IS_TTY=0
+if [[ -t 1 ]]; then STDOUT_IS_TTY=1; fi
+if [[ -t 2 ]]; then STDERR_IS_TTY=1; fi
+
+# >>> XCINSTALL DEFAULTS >>>
+DEFAULT_LABEL='ask'
+DEFAULT_SYMLINK='ask'
+DEFAULT_EXISTING='ask'
+DEFAULT_BACKUP_LABEL='auto'
+DEFAULT_ACTIVATE='ask'
+DEFAULT_PROGRESS='auto'
+DEFAULT_XATTR='auto'
+DEFAULT_UNXIP_BIN=''
+DEFAULT_ARCHIVEUTIL_BIN=''
+DEFAULT_SKIP_VERIFY='0'
+DEFAULT_SYSTEM_XIP='0'
+DEFAULT_POLL_INTERVAL='2'
+DEFAULT_VERBOSE='0'
+# <<< XCINSTALL DEFAULTS <<<
+
+# Precedence: saved DEFAULT_* < env vars < CLI flags
+UNXIP_BIN="${UNXIP_BIN:-$DEFAULT_UNXIP_BIN}"
+USE_SYSTEM_XIP_FALLBACK="${USE_SYSTEM_XIP_FALLBACK:-$DEFAULT_SYSTEM_XIP}"
+ARCHIVEUTIL_BIN="${ARCHIVEUTIL_BIN:-$DEFAULT_ARCHIVEUTIL_BIN}"
+if [[ -z "$ARCHIVEUTIL_BIN" ]]; then
+  ARCHIVEUTIL_BIN="$(command -v archiveutil 2>/dev/null || echo /usr/bin/archiveutil)"
+fi
+PROGRESS_MODE="${PROGRESS_MODE:-$DEFAULT_PROGRESS}"
+CLEAN_XATTR_MODE="${CLEAN_XATTR_MODE:-$DEFAULT_XATTR}"
+if [[ "${FORCE_XATTR_CLEAN:-0}" == "1" && "$CLEAN_XATTR_MODE" == "auto" ]]; then
+  CLEAN_XATTR_MODE="always"
+fi
+POLL_INTERVAL="${POLL_INTERVAL:-$DEFAULT_POLL_INTERVAL}"
+VERBOSE="${VERBOSE:-$DEFAULT_VERBOSE}"
+SKIP_VERIFY="${SKIP_VERIFY:-$DEFAULT_SKIP_VERIFY}"
+
+USE_COLOR=1
+if [[ -n "${NO_COLOR:-}" ]]; then USE_COLOR=0; fi
+
+APPS_DIR="/Applications"
+LINK_PATH="${APPS_DIR}/Xcode.app"
+
+MARKER_BEGIN='# >>> XCINSTALL DEFAULTS >>>'
+MARKER_END='# <<< XCINSTALL DEFAULTS <<<'
+
+# =============================================================================
+# Globals & Cleanup
+# =============================================================================
+STAGE_DIR=""
+AEA_WORK_DIR=""
+PRESERVE_STAGE=0
+EXTRACT_LOG=""
+DU_OUT=""
+DU_PID=""
+CHILD_PID=""
+SAVE_TMP=""
+CURSOR_HIDDEN=0
+IN_FINALIZE=0
+TERM_RESIZED=0
+UI_MODE="plain"
+TERM_COLS=80
+
+XCODE_SHORT_VER=""
+XCODE_BUILD_VER=""
+XCODE_LICENSE_TYPE=""
+XCODE_IS_MAS=0
+XCODE_IS_BETA=0
+XCODE_SUGGESTED_LABEL=""
+
+LINK_STATE=""
+RAW_TARGET=""
+RESOLVED_TARGET=""
+EXISTING_OWNER=""
+EXISTING_USER=""
+EXISTING_SHORT_VER=""
+EXISTING_BUILD_VER=""
+EXISTING_LICENSE_TYPE=""
+EXISTING_IS_MAS=0
+EXISTING_DEFAULT=""
+BACKUP_APP=""
+TRASH_DEST=""
+
+# Colors & glyphs (populated by init_colors)
+C_RESET="" C_BOLD="" C_DIM="" C_CYAN="" C_GREEN="" C_YELLOW=""
+E_RESET="" E_DIM="" E_YELLOW="" E_RED=""
+SYM_OK="[ok]"
+SYM_WARN="[!]"
+SYM_ERR="[x]"
+
+restore_cursor() {
+  if [[ "$CURSOR_HIDDEN" -eq 1 ]]; then
+    tput cnorm 2>/dev/null || true
+    CURSOR_HIDDEN=0
+  fi
+}
+
+stop_pid() {
+  local pid="$1"
+  local wait_ticks="$2"
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    local i=0
+    while kill -0 "$pid" 2>/dev/null && [[ "$i" -lt "$wait_ticks" ]]; do
+      sleep 0.2
+      i=$((i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+  fi
+}
+
+cleanup() {
+  local need_nl=0
+  if [[ "$IN_FINALIZE" -eq 1 ]]; then
+    need_nl=1
+    IN_FINALIZE=0
+  fi
+  trap - WINCH 2>/dev/null || true
+  restore_cursor
+  if [[ -n "$DU_PID" ]]; then
+    stop_pid "$DU_PID" 5
+    DU_PID=""
+  fi
+  if [[ -n "$CHILD_PID" ]]; then
+    printf '\nStopping extraction...\n' >&2
+    stop_pid "$CHILD_PID" 25
+    CHILD_PID=""
+    need_nl=0
+  fi
+  if [[ "$need_nl" -eq 1 && "$STDOUT_IS_TTY" -eq 1 ]]; then
+    printf '\n' >&2
+  fi
+  if [[ -n "$SAVE_TMP" && -f "$SAVE_TMP" ]]; then
+    rm -f "$SAVE_TMP"
+  fi
+  if [[ -n "$DU_OUT" && -f "$DU_OUT" ]]; then
+    rm -f "$DU_OUT"
+  fi
+  if [[ -n "$EXTRACT_LOG" && -f "$EXTRACT_LOG" ]]; then
+    rm -f "$EXTRACT_LOG"
+  fi
+  if [[ -n "$AEA_WORK_DIR" && -d "$AEA_WORK_DIR" ]]; then
+    rm -rf "$AEA_WORK_DIR"
+  fi
+  if [[ -n "$STAGE_DIR" && -d "$STAGE_DIR" ]]; then
+    if [[ "$PRESERVE_STAGE" -eq 1 ]]; then
+      printf '%sPreserved staging:%s %s\n' "$E_YELLOW" "$E_RESET" "$STAGE_DIR" >&2
+    else
+      rm -rf "$STAGE_DIR"
+    fi
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# =============================================================================
+# Output & Utility Helpers
+# =============================================================================
+is_utf8() {
+  local loc="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+  case "$loc" in
+    *UTF-8*|*utf8*) return 0 ;;
+  esac
+  if command -v locale >/dev/null 2>&1; then
+    case "$(locale charmap 2>/dev/null || true)" in
+      UTF-8|utf8) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+init_colors() {
+  if [[ "$USE_COLOR" -eq 1 && -n "${TERM:-}" && "${TERM:-}" != "dumb" ]]; then
+    if [[ "$STDOUT_IS_TTY" -eq 1 ]]; then
+      C_RESET=$'\033[0m'
+      C_BOLD=$'\033[1m'
+      C_DIM=$'\033[2m'
+      C_CYAN=$'\033[36m'
+      C_GREEN=$'\033[32m'
+      C_YELLOW=$'\033[33m'
+    fi
+    if [[ "$STDERR_IS_TTY" -eq 1 ]]; then
+      E_RESET=$'\033[0m'
+      E_DIM=$'\033[2m'
+      E_YELLOW=$'\033[33m'
+      E_RED=$'\033[31m'
+    fi
+  fi
+  if is_utf8; then
+    SYM_OK="✓"
+    SYM_WARN="!"
+    SYM_ERR="✗"
+  else
+    SYM_OK="[ok]"
+    SYM_WARN="[!]"
+    SYM_ERR="[x]"
+  fi
+}
+
+ok()   { printf '%s%s%s %s\n' "$C_GREEN" "$SYM_OK" "$C_RESET" "$*"; }
+warn() { printf '%s%s%s %s\n' "$E_YELLOW" "$SYM_WARN" "$E_RESET" "$*" >&2; }
+err()  { printf '%s%s%s %s\n' "$E_RED" "$SYM_ERR" "$E_RESET" "$*" >&2; }
+vlog() {
+  if [[ "$VERBOSE" -eq 1 ]]; then
+    printf '%s%s%s\n' "$C_DIM" "$*" "$C_RESET"
+  fi
+}
+die() {
+  err "$*"
+  exit 1
+}
+
+require_value() {
+  if [[ "$1" -lt 2 ]]; then
+    die "Option '$2' requires a value."
+  fi
+}
+
+to_lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+sh_quote() {
+  printf "'"
+  printf '%s' "$1" | sed "s/'/'\\\\''/g"
+  printf "'"
+}
+
+is_valid_label() {
+  local label="$1"
+  [[ -n "$label" && "$label" != *"/"* && "$label" != ".." && "$label" != "." ]]
+}
+
+resolve_path() {
+  local path="$1"
+  local hops=0 target dir base found
+  if [[ "$path" != */* ]]; then
+    found="$(command -v "$path" 2>/dev/null || true)"
+    if [[ -n "$found" ]]; then
+      path="$found"
+    fi
+  fi
+  while [[ -L "$path" && "$hops" -lt 10 ]]; do
+    target="$(readlink "$path")"
+    case "$target" in
+      /*) path="$target" ;;
+      *) path="$(dirname "$path")/$target" ;;
+    esac
+    hops=$((hops + 1))
+  done
+  path="${path%/}"
+  dir="$(dirname "$path")"
+  base="$(basename "$path")"
+  if [[ -d "$path" ]]; then
+    (CDPATH='' cd -P -- "$path" 2>/dev/null && pwd -P) || printf '%s\n' "$path"
+  elif [[ -d "$dir" ]]; then
+    printf '%s/%s\n' "$(CDPATH='' cd -P -- "$dir" 2>/dev/null && pwd -P || printf '%s' "$dir")" "$base"
+  else
+    printf '%s\n' "$path"
+  fi
+}
+
+# =============================================================================
+# Usage & Argument Parsing
+# =============================================================================
+usage() {
+  cat <<'EOF'
+Usage: xcinstall [options] <Xcode.aea-or-.xip> [label]
+       xcinstall --set-default [options]
+       xcinstall --show-defaults | --reset-defaults
+
+Install options:
+  -l, --label <name|auto|ask>      Destination folder Xcode-<label>.app
+  -s, --symlink                    Create or repoint /Applications/Xcode.app
+      --no-symlink                 Leave /Applications/Xcode.app symlink alone
+      --existing <rename|trash|keep|ask>
+                                   Action when /Applications/Xcode.app is a real app
+                                   (rename/trash imply --symlink unless --no-symlink)
+      --backup-label <name|auto|ask>
+                                   Label for renamed existing Xcode.app
+  -a, --activate                   Run xcode-select -s, license accept, firstLaunch
+      --no-activate                Skip CLI activation
+      --progress <auto|bar|gum|plain>
+                                   Progress UI (default: auto)
+      --xattr <auto|always|never>  Quarantine removal policy (default: auto)
+      --clean-xattr                Alias for --xattr always
+      --no-clean-xattr             Alias for --xattr never
+      --unxip <path|auto>          Path to unxip binary
+      --archiveutil <path|auto>    Path to archiveutil binary
+      --skip-verify                Skip Apple cert chain check on .aea via aea+aa
+                                   (faster; unxip already skips .xip checks)
+      --no-skip-verify             Use archiveutil with full verification (stock default)
+      --system-xip                 Allow /usr/bin/xip --expand fallback
+      --no-system-xip              Disable /usr/bin/xip fallback
+      --poll <seconds>             Async du polling interval for unxip/xip (>= 1)
+      --non-interactive            Fail and list missing flags if a decision is needed
+  -v, --verbose                    Show full plan, staging path, and tool output
+      --no-color                   Disable ANSI colors (also honors NO_COLOR)
+
+Saved defaults (stored directly inside this script):
+      --set-default                Save explicitly passed flags as new defaults
+      --show-defaults              Print current saved defaults and exit
+      --reset-defaults             Reset saved defaults back to stock values
+  -h, --help                       Show this help message
+
+Examples:
+  # Save preferred defaults once (no config file created)
+  xcinstall --set-default --label auto --existing rename --symlink --activate
+
+  # Future installs run straight through with no prompts
+  xcinstall ~/Downloads/Xcode_27.4.aea
+
+  # Strict unattended run (fails immediately if any needed flag is missing)
+  xcinstall ~/Downloads/Xcode_27.3.xip --non-interactive
+EOF
+}
+
+DO_SET_DEFAULT=0
+DO_SHOW_DEFAULTS=0
+DO_RESET_DEFAULTS=0
+FORCE_NON_INTERACTIVE=0
+
+LABEL_SET=0;        FLAG_LABEL=""
+SYMLINK_SET=0;      FLAG_SYMLINK=""
+EXISTING_SET=0;     FLAG_EXISTING=""
+BACKUP_LABEL_SET=0; FLAG_BACKUP_LABEL=""
+ACTIVATE_SET=0;     FLAG_ACTIVATE=""
+PROGRESS_SET=0;     FLAG_PROGRESS=""
+XATTR_SET=0;        FLAG_XATTR=""
+UNXIP_SET=0;        FLAG_UNXIP=""
+ARCHIVEUTIL_SET=0;  FLAG_ARCHIVEUTIL=""
+SYSTEM_XIP_SET=0;   FLAG_SYSTEM_XIP=""
+POLL_SET=0;         FLAG_POLL=""
+VERBOSE_SET=0;      FLAG_VERBOSE=""
+SKIP_VERIFY_SET=0;  FLAG_SKIP_VERIFY=""
+
+POS_COUNT=0
+POS_1=""
+POS_2=""
+POS_EXTRA=""
+
+add_positional() {
+  POS_COUNT=$((POS_COUNT + 1))
+  if [[ "$POS_COUNT" -eq 1 ]]; then
+    POS_1="$1"
+  elif [[ "$POS_COUNT" -eq 2 ]]; then
+    POS_2="$1"
+  elif [[ -z "$POS_EXTRA" ]]; then
+    POS_EXTRA="$1"
+  fi
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --set-default)
+      DO_SET_DEFAULT=1
+      shift
+      ;;
+    --show-defaults)
+      DO_SHOW_DEFAULTS=1
+      shift
+      ;;
+    --reset-defaults)
+      DO_RESET_DEFAULTS=1
+      shift
+      ;;
+    -l|--label)
+      require_value "$#" "$1"
+      FLAG_LABEL="$2"; LABEL_SET=1
+      shift 2
+      ;;
+    --label=*)
+      FLAG_LABEL="${1#*=}"; LABEL_SET=1
+      shift
+      ;;
+    -s|--symlink)
+      FLAG_SYMLINK="yes"; SYMLINK_SET=1
+      shift
+      ;;
+    --no-symlink)
+      FLAG_SYMLINK="no"; SYMLINK_SET=1
+      shift
+      ;;
+    --existing)
+      require_value "$#" "$1"
+      FLAG_EXISTING="$2"; EXISTING_SET=1
+      shift 2
+      ;;
+    --existing=*)
+      FLAG_EXISTING="${1#*=}"; EXISTING_SET=1
+      shift
+      ;;
+    --backup-label)
+      require_value "$#" "$1"
+      FLAG_BACKUP_LABEL="$2"; BACKUP_LABEL_SET=1
+      shift 2
+      ;;
+    --backup-label=*)
+      FLAG_BACKUP_LABEL="${1#*=}"; BACKUP_LABEL_SET=1
+      shift
+      ;;
+    -a|--activate)
+      FLAG_ACTIVATE="yes"; ACTIVATE_SET=1
+      shift
+      ;;
+    --no-activate)
+      FLAG_ACTIVATE="no"; ACTIVATE_SET=1
+      shift
+      ;;
+    --progress)
+      require_value "$#" "$1"
+      FLAG_PROGRESS="$2"; PROGRESS_SET=1
+      shift 2
+      ;;
+    --progress=*)
+      FLAG_PROGRESS="${1#*=}"; PROGRESS_SET=1
+      shift
+      ;;
+    --xattr)
+      require_value "$#" "$1"
+      FLAG_XATTR="$2"; XATTR_SET=1
+      shift 2
+      ;;
+    --xattr=*)
+      FLAG_XATTR="${1#*=}"; XATTR_SET=1
+      shift
+      ;;
+    --clean-xattr)
+      FLAG_XATTR="always"; XATTR_SET=1
+      shift
+      ;;
+    --no-clean-xattr)
+      FLAG_XATTR="never"; XATTR_SET=1
+      shift
+      ;;
+    --unxip)
+      require_value "$#" "$1"
+      FLAG_UNXIP="$2"; UNXIP_SET=1
+      shift 2
+      ;;
+    --unxip=*)
+      FLAG_UNXIP="${1#*=}"; UNXIP_SET=1
+      shift
+      ;;
+    --archiveutil)
+      require_value "$#" "$1"
+      FLAG_ARCHIVEUTIL="$2"; ARCHIVEUTIL_SET=1
+      shift 2
+      ;;
+    --archiveutil=*)
+      FLAG_ARCHIVEUTIL="${1#*=}"; ARCHIVEUTIL_SET=1
+      shift
+      ;;
+    --skip-verify)
+      FLAG_SKIP_VERIFY="1"; SKIP_VERIFY_SET=1
+      shift
+      ;;
+    --no-skip-verify)
+      FLAG_SKIP_VERIFY="0"; SKIP_VERIFY_SET=1
+      shift
+      ;;
+    --system-xip)
+      FLAG_SYSTEM_XIP="1"; SYSTEM_XIP_SET=1
+      shift
+      ;;
+    --no-system-xip)
+      FLAG_SYSTEM_XIP="0"; SYSTEM_XIP_SET=1
+      shift
+      ;;
+    --poll)
+      require_value "$#" "$1"
+      FLAG_POLL="$2"; POLL_SET=1
+      shift 2
+      ;;
+    --poll=*)
+      FLAG_POLL="${1#*=}"; POLL_SET=1
+      shift
+      ;;
+    -v|--verbose)
+      FLAG_VERBOSE="1"; VERBOSE_SET=1
+      shift
+      ;;
+    --no-color)
+      USE_COLOR=0
+      shift
+      ;;
+    --non-interactive)
+      FORCE_NON_INTERACTIVE=1
+      shift
+      ;;
+    --)
+      shift
+      while [[ $# -gt 0 ]]; do
+        add_positional "$1"
+        shift
+      done
+      ;;
+    -*)
+      init_colors
+      die "Unknown option: $1 (run 'xcinstall --help' for usage)."
+      ;;
+    *)
+      add_positional "$1"
+      shift
+      ;;
+  esac
+done
+
+init_colors
+
+# Validate flag values before saving or executing
+if [[ "$LABEL_SET" -eq 1 && "$FLAG_LABEL" != "auto" && "$FLAG_LABEL" != "ask" ]]; then
+  if ! is_valid_label "$FLAG_LABEL"; then
+    die "Invalid --label '$FLAG_LABEL' (cannot be empty or contain '/', '.', or '..')."
+  fi
+fi
+
+if [[ "$BACKUP_LABEL_SET" -eq 1 && "$FLAG_BACKUP_LABEL" != "auto" && "$FLAG_BACKUP_LABEL" != "ask" ]]; then
+  if ! is_valid_label "$FLAG_BACKUP_LABEL"; then
+    die "Invalid --backup-label '$FLAG_BACKUP_LABEL' (cannot be empty or contain '/', '.', or '..')."
+  fi
+fi
+
+if [[ "$EXISTING_SET" -eq 1 ]]; then
+  case "$FLAG_EXISTING" in
+    rename|trash|keep|ask) ;;
+    *) die "Invalid --existing '$FLAG_EXISTING' (expected: rename, trash, keep, or ask)." ;;
+  esac
+fi
+
+if [[ "$PROGRESS_SET" -eq 1 ]]; then
+  PROGRESS_MODE="$FLAG_PROGRESS"
+fi
+case "$PROGRESS_MODE" in
+  auto|bar|gum|plain) ;;
+  *) die "Invalid --progress '$PROGRESS_MODE' (expected: auto, bar, gum, or plain)." ;;
+esac
+
+if [[ "$XATTR_SET" -eq 1 ]]; then
+  CLEAN_XATTR_MODE="$FLAG_XATTR"
+fi
+case "$CLEAN_XATTR_MODE" in
+  auto|always|never) ;;
+  *) die "Invalid --xattr '$CLEAN_XATTR_MODE' (expected: auto, always, or never)." ;;
+esac
+
+if [[ "$UNXIP_SET" -eq 1 ]]; then
+  if [[ "$FLAG_UNXIP" == "auto" ]]; then
+    UNXIP_BIN=""
+  else
+    [[ -x "$FLAG_UNXIP" ]] || die "Invalid --unxip path (not executable): $FLAG_UNXIP"
+    UNXIP_BIN="$FLAG_UNXIP"
+  fi
+fi
+
+if [[ "$ARCHIVEUTIL_SET" -eq 1 ]]; then
+  if [[ "$FLAG_ARCHIVEUTIL" == "auto" ]]; then
+    ARCHIVEUTIL_BIN="$(command -v archiveutil 2>/dev/null || echo /usr/bin/archiveutil)"
+  else
+    [[ -x "$FLAG_ARCHIVEUTIL" ]] || die "Invalid --archiveutil path (not executable): $FLAG_ARCHIVEUTIL"
+    ARCHIVEUTIL_BIN="$FLAG_ARCHIVEUTIL"
+  fi
+fi
+
+if [[ "$SYSTEM_XIP_SET" -eq 1 ]]; then USE_SYSTEM_XIP_FALLBACK="$FLAG_SYSTEM_XIP"; fi
+if [[ "$POLL_SET" -eq 1 ]]; then POLL_INTERVAL="$FLAG_POLL"; fi
+case "$POLL_INTERVAL" in
+  ''|*[!0-9]*|0) die "Invalid --poll '$POLL_INTERVAL' (expected integer >= 1)." ;;
+esac
+if [[ "$VERBOSE_SET" -eq 1 ]]; then VERBOSE="$FLAG_VERBOSE"; fi
+if [[ "$SKIP_VERIFY_SET" -eq 1 ]]; then SKIP_VERIFY="$FLAG_SKIP_VERIFY"; fi
+case "$SKIP_VERIFY" in
+  0|1) ;;
+  *) die "Invalid SKIP_VERIFY '$SKIP_VERIFY' (expected: 0 or 1)." ;;
+esac
+
+# =============================================================================
+# Self-Contained Defaults Management
+# =============================================================================
+show_defaults() {
+  printf '%s%sDefaults%s %s(%s)%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET" "$C_DIM" "$(resolve_path "${BASH_SOURCE[0]}")" "$C_RESET"
+  printf '  %-14s %s\n' "label:"        "$DEFAULT_LABEL"
+  printf '  %-14s %s\n' "symlink:"      "$DEFAULT_SYMLINK"
+  printf '  %-14s %s\n' "existing:"     "$DEFAULT_EXISTING"
+  printf '  %-14s %s\n' "backup-label:" "$DEFAULT_BACKUP_LABEL"
+  printf '  %-14s %s\n' "activate:"     "$DEFAULT_ACTIVATE"
+  printf '  %-14s %s\n' "progress:"     "$DEFAULT_PROGRESS"
+  printf '  %-14s %s\n' "xattr:"        "$DEFAULT_XATTR"
+  printf '  %-14s %s\n' "unxip:"        "${DEFAULT_UNXIP_BIN:-auto}"
+  printf '  %-14s %s\n' "archiveutil:"  "${DEFAULT_ARCHIVEUTIL_BIN:-auto}"
+  printf '  %-14s %s\n' "skip-verify:"  "$DEFAULT_SKIP_VERIFY"
+  printf '  %-14s %s\n' "system-xip:"   "$DEFAULT_SYSTEM_XIP"
+  printf '  %-14s %s\n' "poll:"         "${DEFAULT_POLL_INTERVAL}s"
+  printf '  %-14s %s\n' "verbose:"      "$DEFAULT_VERBOSE"
+}
+
+write_self_defaults() {
+  local script_path orig_mode begin_count end_count in_block saw_begin saw_end line
+  script_path="$(resolve_path "${BASH_SOURCE[0]}")"
+  [[ -f "$script_path" ]] || die "cannot locate script file at: $script_path"
+  [[ -w "$script_path" ]] || die "script file is not writable: $script_path"
+
+  begin_count="$(grep -Fxc "$MARKER_BEGIN" "$script_path" || true)"
+  end_count="$(grep -Fxc "$MARKER_END" "$script_path" || true)"
+  if [[ "$begin_count" -ne 1 || "$end_count" -ne 1 ]]; then
+    die "Defaults markers missing or duplicated in $script_path."
+  fi
+
+  orig_mode="$(stat -f '%Lp' "$script_path")"
+  SAVE_TMP="$(mktemp "$(dirname "$script_path")/.xcinstall.XXXXXX")"
+
+  in_block=0
+  saw_begin=0
+  saw_end=0
+  {
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$line" == "$MARKER_BEGIN" ]]; then
+        in_block=1
+        saw_begin=1
+        printf '%s\n' "$MARKER_BEGIN"
+        printf 'DEFAULT_LABEL=%s\n'          "$(sh_quote "$DEFAULT_LABEL")"
+        printf 'DEFAULT_SYMLINK=%s\n'        "$(sh_quote "$DEFAULT_SYMLINK")"
+        printf 'DEFAULT_EXISTING=%s\n'       "$(sh_quote "$DEFAULT_EXISTING")"
+        printf 'DEFAULT_BACKUP_LABEL=%s\n'   "$(sh_quote "$DEFAULT_BACKUP_LABEL")"
+        printf 'DEFAULT_ACTIVATE=%s\n'       "$(sh_quote "$DEFAULT_ACTIVATE")"
+        printf 'DEFAULT_PROGRESS=%s\n'       "$(sh_quote "$DEFAULT_PROGRESS")"
+        printf 'DEFAULT_XATTR=%s\n'          "$(sh_quote "$DEFAULT_XATTR")"
+        printf 'DEFAULT_UNXIP_BIN=%s\n'      "$(sh_quote "$DEFAULT_UNXIP_BIN")"
+        printf 'DEFAULT_ARCHIVEUTIL_BIN=%s\n' "$(sh_quote "$DEFAULT_ARCHIVEUTIL_BIN")"
+        printf 'DEFAULT_SKIP_VERIFY=%s\n'     "$(sh_quote "$DEFAULT_SKIP_VERIFY")"
+        printf 'DEFAULT_SYSTEM_XIP=%s\n'     "$(sh_quote "$DEFAULT_SYSTEM_XIP")"
+        printf 'DEFAULT_POLL_INTERVAL=%s\n'  "$(sh_quote "$DEFAULT_POLL_INTERVAL")"
+        printf 'DEFAULT_VERBOSE=%s\n'        "$(sh_quote "$DEFAULT_VERBOSE")"
+        continue
+      fi
+      if [[ "$line" == "$MARKER_END" ]]; then
+        in_block=0
+        saw_end=1
+        printf '%s\n' "$MARKER_END"
+        continue
+      fi
+      if [[ "$in_block" -eq 0 ]]; then
+        printf '%s\n' "$line"
+      fi
+    done < "$script_path"
+  } > "$SAVE_TMP"
+
+  if [[ "$saw_begin" -ne 1 || "$saw_end" -ne 1 ]]; then
+    die "failed to locate defaults block cleanly."
+  fi
+
+  if ! bash -n "$SAVE_TMP"; then
+    die "generated script failed syntax check; aborted without modifying $script_path."
+  fi
+
+  chmod "$orig_mode" "$SAVE_TMP"
+  mv -f "$SAVE_TMP" "$script_path"
+  SAVE_TMP=""
+}
+
+if [[ "$DO_RESET_DEFAULTS" -eq 1 || "$DO_SET_DEFAULT" -eq 1 ]]; then
+  if [[ "$DO_RESET_DEFAULTS" -eq 1 ]]; then
+    DEFAULT_LABEL='ask'
+    DEFAULT_SYMLINK='ask'
+    DEFAULT_EXISTING='ask'
+    DEFAULT_BACKUP_LABEL='auto'
+    DEFAULT_ACTIVATE='ask'
+    DEFAULT_PROGRESS='auto'
+    DEFAULT_XATTR='auto'
+    DEFAULT_UNXIP_BIN=''
+    DEFAULT_ARCHIVEUTIL_BIN=''
+    DEFAULT_SKIP_VERIFY='0'
+    DEFAULT_SYSTEM_XIP='0'
+    DEFAULT_POLL_INTERVAL='2'
+    DEFAULT_VERBOSE='0'
+  fi
+
+  if [[ "$DO_SET_DEFAULT" -eq 1 ]]; then
+    ANY_DEFAULT_FLAG=0
+    if [[ "$LABEL_SET" -eq 1 ]]; then        DEFAULT_LABEL="$FLAG_LABEL"; ANY_DEFAULT_FLAG=1; fi
+    if [[ "$SYMLINK_SET" -eq 1 ]]; then      DEFAULT_SYMLINK="$FLAG_SYMLINK"; ANY_DEFAULT_FLAG=1; fi
+    if [[ "$EXISTING_SET" -eq 1 ]]; then     DEFAULT_EXISTING="$FLAG_EXISTING"; ANY_DEFAULT_FLAG=1; fi
+    if [[ "$BACKUP_LABEL_SET" -eq 1 ]]; then DEFAULT_BACKUP_LABEL="$FLAG_BACKUP_LABEL"; ANY_DEFAULT_FLAG=1; fi
+    if [[ "$ACTIVATE_SET" -eq 1 ]]; then     DEFAULT_ACTIVATE="$FLAG_ACTIVATE"; ANY_DEFAULT_FLAG=1; fi
+    if [[ "$PROGRESS_SET" -eq 1 ]]; then     DEFAULT_PROGRESS="$FLAG_PROGRESS"; ANY_DEFAULT_FLAG=1; fi
+    if [[ "$XATTR_SET" -eq 1 ]]; then        DEFAULT_XATTR="$FLAG_XATTR"; ANY_DEFAULT_FLAG=1; fi
+    if [[ "$UNXIP_SET" -eq 1 ]]; then
+      if [[ "$FLAG_UNXIP" == "auto" ]]; then DEFAULT_UNXIP_BIN=""; else DEFAULT_UNXIP_BIN="$FLAG_UNXIP"; fi
+      ANY_DEFAULT_FLAG=1
+    fi
+    if [[ "$ARCHIVEUTIL_SET" -eq 1 ]]; then
+      if [[ "$FLAG_ARCHIVEUTIL" == "auto" ]]; then DEFAULT_ARCHIVEUTIL_BIN=""; else DEFAULT_ARCHIVEUTIL_BIN="$FLAG_ARCHIVEUTIL"; fi
+      ANY_DEFAULT_FLAG=1
+    fi
+    if [[ "$SKIP_VERIFY_SET" -eq 1 ]]; then  DEFAULT_SKIP_VERIFY="$FLAG_SKIP_VERIFY"; ANY_DEFAULT_FLAG=1; fi
+    if [[ "$SYSTEM_XIP_SET" -eq 1 ]]; then   DEFAULT_SYSTEM_XIP="$FLAG_SYSTEM_XIP"; ANY_DEFAULT_FLAG=1; fi
+    if [[ "$POLL_SET" -eq 1 ]]; then         DEFAULT_POLL_INTERVAL="$FLAG_POLL"; ANY_DEFAULT_FLAG=1; fi
+    if [[ "$VERBOSE_SET" -eq 1 ]]; then      DEFAULT_VERBOSE="$FLAG_VERBOSE"; ANY_DEFAULT_FLAG=1; fi
+
+    if [[ "$DO_RESET_DEFAULTS" -eq 0 && "$ANY_DEFAULT_FLAG" -eq 0 ]]; then
+      die "--set-default requires at least one option flag (for example: --label auto --existing rename --symlink --activate)."
+    fi
+  fi
+
+  if [[ "$DEFAULT_EXISTING" == "keep" && "$DEFAULT_SYMLINK" == "yes" ]]; then
+    die "Cannot save conflicting defaults: --existing keep with --symlink."
+  fi
+
+  write_self_defaults
+  if [[ "$DO_RESET_DEFAULTS" -eq 1 && "$DO_SET_DEFAULT" -eq 0 ]]; then
+    ok "Defaults reset in $(resolve_path "${BASH_SOURCE[0]}")"
+  else
+    ok "Defaults saved in $(resolve_path "${BASH_SOURCE[0]}")"
+  fi
+
+  if [[ "$DO_SHOW_DEFAULTS" -eq 1 || "$POS_COUNT" -eq 0 ]]; then
+    show_defaults
+    exit 0
+  fi
+elif [[ "$DO_SHOW_DEFAULTS" -eq 1 ]]; then
+  show_defaults
+  if [[ "$POS_COUNT" -eq 0 ]]; then
+    exit 0
+  fi
+fi
+
+if [[ "$POS_COUNT" -gt 2 ]]; then
+  die "Unexpected extra argument: $POS_EXTRA (run 'xcinstall --help' for usage)."
+fi
+if [[ "$POS_COUNT" -lt 1 ]]; then
+  usage >&2
+  exit 1
+fi
+
+ARCHIVE_INPUT="$POS_1"
+if [[ "$POS_COUNT" -eq 2 ]]; then
+  if [[ "$LABEL_SET" -eq 1 ]]; then
+    die "Pass label either via --label or as the 2nd positional argument, not both."
+  fi
+  FLAG_LABEL="$POS_2"
+  LABEL_SET=1
+  if [[ "$FLAG_LABEL" != "auto" && "$FLAG_LABEL" != "ask" ]] && ! is_valid_label "$FLAG_LABEL"; then
+    die "Invalid label '$FLAG_LABEL' (cannot be empty or contain '/', '.', or '..')."
+  fi
+fi
+
+# Resolve effective initial settings (saved defaults overridden by CLI flags)
+VERSION_LABEL="$DEFAULT_LABEL"
+if [[ "$LABEL_SET" -eq 1 ]]; then VERSION_LABEL="$FLAG_LABEL"; fi
+
+SYMLINK_ACTION="$DEFAULT_SYMLINK"
+SYMLINK_DECIDED=0
+if [[ "$DEFAULT_SYMLINK" != "ask" ]]; then SYMLINK_DECIDED=1; fi
+if [[ "$SYMLINK_SET" -eq 1 ]]; then SYMLINK_ACTION="$FLAG_SYMLINK"; SYMLINK_DECIDED=1; fi
+
+EXISTING_ACTION="$DEFAULT_EXISTING"
+EXISTING_DECIDED=0
+if [[ "$DEFAULT_EXISTING" != "ask" ]]; then EXISTING_DECIDED=1; fi
+if [[ "$EXISTING_SET" -eq 1 ]]; then
+  EXISTING_ACTION="$FLAG_EXISTING"
+  if [[ "$FLAG_EXISTING" == "ask" ]]; then EXISTING_DECIDED=0; else EXISTING_DECIDED=1; fi
+fi
+
+BACKUP_LABEL="$DEFAULT_BACKUP_LABEL"
+BACKUP_DECIDED=1
+if [[ "$DEFAULT_BACKUP_LABEL" == "ask" ]]; then BACKUP_DECIDED=0; fi
+if [[ "$BACKUP_LABEL_SET" -eq 1 ]]; then
+  BACKUP_LABEL="$FLAG_BACKUP_LABEL"
+  if [[ "$FLAG_BACKUP_LABEL" == "ask" ]]; then BACKUP_DECIDED=0; else BACKUP_DECIDED=1; fi
+fi
+
+ACTIVATE_ACTION="$DEFAULT_ACTIVATE"
+ACTIVATE_DECIDED=0
+if [[ "$DEFAULT_ACTIVATE" != "ask" ]]; then ACTIVATE_DECIDED=1; fi
+if [[ "$ACTIVATE_SET" -eq 1 ]]; then ACTIVATE_ACTION="$FLAG_ACTIVATE"; ACTIVATE_DECIDED=1; fi
+
+# =============================================================================
+# Core Helpers
+# =============================================================================
+is_interactive() {
+  [[ "$FORCE_NON_INTERACTIVE" -eq 0 && -t 0 ]]
+}
+
+read_plist_key() {
+  local plist_path="$1"
+  local key="$2"
+  if [[ -f "$plist_path" ]]; then
+    /usr/libexec/PlistBuddy -c "Print :${key}" "$plist_path" 2>/dev/null || echo ""
+  else
+    echo ""
+  fi
+}
+
+inspect_xcode_bundle() {
+  local app_path="$1"
+  local version_plist="${app_path}/Contents/version.plist"
+  local info_plist="${app_path}/Contents/Info.plist"
+  local license_plist="${app_path}/Contents/Resources/LicenseInfo.plist"
+  local base_name display_name bundle_name lic_lower base_lower disp_lower name_lower
+
+  XCODE_SHORT_VER="$(read_plist_key "$version_plist" "CFBundleShortVersionString")"
+  if [[ -z "$XCODE_SHORT_VER" ]]; then
+    XCODE_SHORT_VER="$(read_plist_key "$info_plist" "CFBundleShortVersionString")"
+  fi
+  if [[ -z "$XCODE_SHORT_VER" ]]; then XCODE_SHORT_VER="unknown"; fi
+
+  XCODE_BUILD_VER="$(read_plist_key "$version_plist" "ProductBuildVersion")"
+  if [[ -z "$XCODE_BUILD_VER" ]]; then
+    XCODE_BUILD_VER="$(read_plist_key "$info_plist" "CFBundleVersion")"
+  fi
+  if [[ -z "$XCODE_BUILD_VER" ]]; then XCODE_BUILD_VER="unknown"; fi
+
+  XCODE_LICENSE_TYPE="$(read_plist_key "$license_plist" "licenseType")"
+  if [[ -z "$XCODE_LICENSE_TYPE" ]]; then XCODE_LICENSE_TYPE="unknown"; fi
+
+  if [[ -e "${app_path}/Contents/_MASReceipt/receipt" ]]; then
+    XCODE_IS_MAS=1
+  else
+    XCODE_IS_MAS=0
+  fi
+
+  base_name="$(basename "$app_path")"
+  display_name="$(read_plist_key "$info_plist" "CFBundleDisplayName")"
+  bundle_name="$(read_plist_key "$info_plist" "CFBundleName")"
+
+  lic_lower="$(to_lower "$XCODE_LICENSE_TYPE")"
+  base_lower="$(to_lower "$base_name")"
+  disp_lower="$(to_lower "$display_name")"
+  name_lower="$(to_lower "$bundle_name")"
+
+  XCODE_IS_BETA=0
+  if [[ "$lic_lower" == "beta" || "$base_lower" == *beta* || "$disp_lower" == *beta* || "$name_lower" == *beta* ]]; then
+    XCODE_IS_BETA=1
+  fi
+
+  if [[ "$XCODE_IS_BETA" -eq 1 ]]; then
+    if [[ "$XCODE_BUILD_VER" != "unknown" ]]; then
+      XCODE_SUGGESTED_LABEL="${XCODE_SHORT_VER}-beta-${XCODE_BUILD_VER}"
+    else
+      XCODE_SUGGESTED_LABEL="${XCODE_SHORT_VER}-beta"
+    fi
+  else
+    XCODE_SUGGESTED_LABEL="$XCODE_SHORT_VER"
+  fi
+}
+
+guess_label_from_filename() {
+  local base lower ver tag num
+  base="$(basename "$1")"
+  base="${base%.*}"
+  lower="$(to_lower "$base")"
+
+  if [[ "$lower" =~ ^xcode[_-]([0-9]+(\.[0-9]+)*)([_-](beta|rc|release[_-]candidate)([_-]?([0-9]+))?)? ]]; then
+    ver="${BASH_REMATCH[1]:-}"
+    tag="${BASH_REMATCH[4]:-}"
+    num="${BASH_REMATCH[6]:-}"
+    case "$tag" in
+      release[_-]candidate) tag="rc" ;;
+    esac
+    if [[ -n "$tag" && -n "$num" ]]; then
+      printf '%s-%s-%s\n' "$ver" "$tag" "$num"
+    elif [[ -n "$tag" ]]; then
+      printf '%s-%s\n' "$ver" "$tag"
+    else
+      printf '%s\n' "$ver"
+    fi
+  else
+    printf '%s\n' ""
+  fi
+}
+
+resolve_unxip_bin() {
+  if [[ -n "$UNXIP_BIN" ]]; then
+    printf '%s\n' "$UNXIP_BIN"
+    return
+  fi
+  if [[ -x /usr/local/bin/unxip ]]; then
+    printf '%s\n' "/usr/local/bin/unxip"
+  elif [[ -x /opt/homebrew/bin/unxip ]]; then
+    printf '%s\n' "/opt/homebrew/bin/unxip"
+  elif command -v unxip >/dev/null 2>&1; then
+    command -v unxip
+  else
+    printf '%s\n' ""
+  fi
+}
+
+extract_aea_pubkey() {
+  local archive_path="$1"
+  local chain_out="$2"
+  local pub_out="$3"
+  local perl_bin openssl_bin
+
+  perl_bin="$(command -v perl 2>/dev/null || echo /usr/bin/perl)"
+  openssl_bin="$(command -v openssl 2>/dev/null || echo /usr/bin/openssl)"
+  [[ -x "$perl_bin" ]] || die "perl not found (required for --skip-verify)."
+  [[ -x "$openssl_bin" ]] || die "openssl not found (required for --skip-verify)."
+
+  # shellcheck disable=SC2016
+  if ! "$perl_bin" -e '
+    use strict;
+    use warnings;
+    my ($in, $out) = @ARGV;
+    open my $fh, "<:raw", $in or die "cannot open archive: $!\n";
+    my $hdr;
+    read($fh, $hdr, 12) == 12 or die "truncated AEA header\n";
+    my ($magic, $profile, $scrypt_pad, $auth_len) = unpack("a4vvV", $hdr);
+    die "not an AEA1 archive\n" if $magic ne "AEA1";
+    die "AEA profile $profile is encrypted or unsupported; rerun without --skip-verify\n" if $profile != 0;
+    die "implausible AEA auth data length ($auth_len)\n" if $auth_len == 0 || $auth_len > 16 * 1024 * 1024;
+    my $auth;
+    read($fh, $auth, $auth_len) == $auth_len or die "truncated AEA auth data\n";
+    close $fh;
+    my $pos = 0;
+    my $found = 0;
+    while ($pos + 4 <= length($auth)) {
+      my $entry_len = unpack("V", substr($auth, $pos, 4));
+      last if $entry_len < 4 || $pos + $entry_len > length($auth);
+      my $entry = substr($auth, $pos + 4, $entry_len - 4);
+      my $nul = index($entry, "\0");
+      last if $nul < 0;
+      my $key = substr($entry, 0, $nul);
+      if ($key eq "com.apple.ias.signature.certificate-chain") {
+        open my $ofh, ">:raw", $out or die "cannot write certificate chain: $!\n";
+        print $ofh substr($entry, $nul + 1);
+        close $ofh;
+        $found = 1;
+        last;
+      }
+      $pos += $entry_len;
+    }
+    die "missing com.apple.ias.signature.certificate-chain in AEA auth data; rerun without --skip-verify\n" unless $found;
+  ' "$archive_path" "$chain_out"; then
+    die "failed to read signing certificate from AEA header."
+  fi
+
+  if ! "$openssl_bin" x509 -in "$chain_out" -pubkey -noout >"$pub_out" || [[ ! -s "$pub_out" ]]; then
+    die "failed to extract public key from AEA certificate chain; rerun without --skip-verify."
+  fi
+}
+
+detect_format() {
+  local file_path="$1"
+  local magic_hex
+  magic_hex="$(od -An -tx1 -N 4 "$file_path" | tr -d '[:space:]')"
+  case "$magic_hex" in
+    41454131) echo "aea" ;;
+    78617221) echo "xip" ;;
+    41413031|59414131) echo "raw_aa:${magic_hex}" ;;
+    70627a78) echo "raw_pbzx:${magic_hex}" ;;
+    *) echo "unknown:${magic_hex:-empty}" ;;
+  esac
+}
+
+fmt_kib() {
+  local k="${1:-0}" whole frac
+  case "$k" in ''|*[!0-9]*) k=0 ;; esac
+  if [[ "$k" -ge 1048576 ]]; then
+    whole=$((k / 1048576))
+    frac=$(( ((k % 1048576) * 100 + 524288) / 1048576 ))
+    if [[ "$frac" -ge 100 ]]; then
+      whole=$((whole + 1))
+      frac=0
+    fi
+    printf '%d.%02d GiB' "$whole" "$frac"
+  elif [[ "$k" -ge 1024 ]]; then
+    printf '%d MiB' $(( (k + 512) / 1024 ))
+  else
+    printf '%d KiB' "$k"
+  fi
+}
+
+extractor_display_name() {
+  case "$1" in
+    aea_aa)     printf 'aea+aa' ;;
+    system_xip) printf 'xip' ;;
+    *)          printf '%s' "$1" ;;
+  esac
+}
+
+can_rewrite_line() {
+  [[ "$STDOUT_IS_TTY" -eq 1 && -n "${TERM:-}" && "${TERM:-}" != "dumb" ]]
+}
+
+fmt_time() {
+  local s="$1"
+  printf '%02d:%02d' $((s / 60)) $((s % 60))
+}
+
+repeat_str() {
+  local ch="$1" count="$2" out="" i=0
+  while [[ "$i" -lt "$count" ]]; do
+    out="${out}${ch}"
+    i=$((i + 1))
+  done
+  printf '%s' "$out"
+}
+
+run_maybe_sudo() {
+  local err_file rc
+  err_file="$(mktemp "${TMPDIR:-/tmp}/xcinstall-err.XXXXXX")"
+
+  set +e
+  "$@" 2>"$err_file"
+  rc=$?
+  set -e
+  if [[ "$rc" -eq 0 ]]; then
+    rm -f "$err_file"
+    return 0
+  fi
+
+  if ! grep -qiE 'Permission denied|Operation not permitted|must be run as root|need root|requires root|superuser' "$err_file"; then
+    cat "$err_file" >&2
+    rm -f "$err_file"
+    return "$rc"
+  fi
+
+  set +e
+  sudo -n -- "$@" 2>"$err_file"
+  rc=$?
+  set -e
+  if [[ "$rc" -eq 0 ]]; then
+    rm -f "$err_file"
+    return 0
+  fi
+
+  if grep -qi 'a password is required' "$err_file"; then
+    if [[ ! -t 0 ]]; then
+      err "sudo password required for: $*"
+      rm -f "$err_file"
+      return "$rc"
+    fi
+    printf '%sAdmin privileges required for:%s %s\n' "$C_YELLOW" "$C_RESET" "$*"
+    rm -f "$err_file"
+    sudo -- "$@"
+    return $?
+  fi
+
+  if grep -qi 'Operation not permitted' "$err_file"; then
+    warn "macOS App Management or Full Disk Access may be blocking Terminal."
+    warn "Check System Settings > Privacy & Security > App Management."
+  fi
+  cat "$err_file" >&2
+  rm -f "$err_file"
+  return "$rc"
+}
+
+run_as_root() {
+  local out_file err_file rc
+  if [[ "$EUID" -eq 0 ]]; then
+    if [[ "$VERBOSE" -eq 1 ]]; then
+      "$@"
+      return $?
+    fi
+    out_file="$(mktemp "${TMPDIR:-/tmp}/xcinstall-out.XXXXXX")"
+    set +e
+    "$@" >"$out_file" 2>&1
+    rc=$?
+    set -e
+    if [[ "$rc" -ne 0 ]]; then cat "$out_file" >&2; fi
+    rm -f "$out_file"
+    return "$rc"
+  fi
+
+  out_file="$(mktemp "${TMPDIR:-/tmp}/xcinstall-out.XXXXXX")"
+  err_file="$(mktemp "${TMPDIR:-/tmp}/xcinstall-err.XXXXXX")"
+
+  set +e
+  if [[ "$VERBOSE" -eq 1 ]]; then
+    sudo -n -- "$@" 2>"$err_file"
+  else
+    # shellcheck disable=SC2024
+    sudo -n -- "$@" >"$out_file" 2>"$err_file"
+  fi
+  rc=$?
+  set -e
+  if [[ "$rc" -eq 0 ]]; then
+    rm -f "$out_file" "$err_file"
+    return 0
+  fi
+
+  if grep -qi 'a password is required' "$err_file"; then
+    rm -f "$out_file" "$err_file"
+    if [[ ! -t 0 ]]; then
+      err "sudo password required for: $*"
+      return "$rc"
+    fi
+    printf '%sAdmin privileges required for:%s %s\n' "$C_YELLOW" "$C_RESET" "$*"
+    sudo -- "$@"
+    return $?
+  fi
+
+  if [[ "$VERBOSE" -eq 0 && -s "$out_file" ]]; then cat "$out_file" >&2; fi
+  cat "$err_file" >&2
+  rm -f "$out_file" "$err_file"
+  return "$rc"
+}
+
+strip_quarantine() {
+  local target="$1"
+  local err_file rc err_count unit="files"
+  err_file="$(mktemp "${TMPDIR:-/tmp}/xcinstall-xattr.XXXXXX")"
+
+  if can_rewrite_line; then
+    printf '%sClearing quarantine...%s' "$C_DIM" "$C_RESET"
+  fi
+
+  set +e
+  xattr -r -s -d com.apple.quarantine "$target" 2>"$err_file"
+  rc=$?
+  set -e
+
+  if [[ "$rc" -eq 0 ]] && ! grep -qiE 'Errno (1|13)|Permission denied|Operation not permitted' "$err_file"; then
+    rm -f "$err_file"
+    if can_rewrite_line; then printf '\r\033[2K'; fi
+    ok "Quarantine cleared"
+    return 0
+  fi
+
+  if ! grep -qiE 'Errno (1|13)|Permission denied|Operation not permitted' "$err_file"; then
+    err_count="$(wc -l <"$err_file" | tr -d '[:space:]')"
+    if can_rewrite_line; then printf '\r\033[2K'; fi
+    warn "xattr exited ${rc} with ${err_count} error(s). First 5:"
+    head -n 5 "$err_file" >&2
+    rm -f "$err_file"
+    return 0
+  fi
+
+  err_count="$(wc -l <"$err_file" | tr -d '[:space:]')"
+  if [[ "$err_count" -eq 1 ]]; then unit="file"; fi
+
+  set +e
+  sudo -n -- xattr -r -s -d com.apple.quarantine "$target" 2>"$err_file"
+  rc=$?
+  set -e
+
+  if grep -qi 'a password is required' "$err_file"; then
+    if can_rewrite_line; then printf '\r\033[2K'; fi
+    if [[ ! -t 0 ]]; then
+      warn "sudo password required to finish quarantine removal on $target."
+      rm -f "$err_file"
+      return "$rc"
+    fi
+    printf '%sAdmin privileges required to clear quarantine on %s protected %s.%s\n' "$C_YELLOW" "$err_count" "$unit" "$C_RESET"
+    set +e
+    sudo -- xattr -r -s -d com.apple.quarantine "$target" 2>"$err_file"
+    rc=$?
+    set -e
+  fi
+
+  if can_rewrite_line; then printf '\r\033[2K'; fi
+  if [[ "$rc" -ne 0 || -s "$err_file" ]]; then
+    err_count="$(wc -l <"$err_file" | tr -d '[:space:]')"
+    warn "xattr exited ${rc} with ${err_count} error(s). First 5:"
+    head -n 5 "$err_file" >&2
+    if grep -qi 'Operation not permitted' "$err_file"; then
+      warn "Check immutable flags (ls -lO) or Terminal App Management TCC permission."
+    fi
+  else
+    ok "Quarantine cleared ${C_DIM}(sudo, ${err_count} protected ${unit})${C_RESET}"
+  fi
+  rm -f "$err_file"
+  return 0
+}
+
+set_progress_mode() {
+  if [[ "$PROGRESS_MODE" == "plain" ]]; then
+    UI_MODE="plain"
+  elif [[ "$STDOUT_IS_TTY" -eq 0 || -z "${TERM:-}" || "${TERM:-}" == "dumb" ]]; then
+    UI_MODE="plain"
+  elif [[ "$PROGRESS_MODE" == "gum" ]]; then
+    if command -v gum >/dev/null 2>&1; then
+      UI_MODE="gum"
+    else
+      UI_MODE="bar"
+    fi
+  else
+    UI_MODE="bar"
+  fi
+}
+
+get_term_cols() {
+  local sz="" c=""
+  if [[ -r /dev/tty ]]; then
+    sz="$(stty size </dev/tty 2>/dev/null || true)"
+    if [[ -n "$sz" ]]; then
+      read -r _ c <<< "$sz"
+    fi
+  fi
+  case "$c" in
+    ''|*[!0-9]*) c="$(tput cols 2>/dev/null || echo 80)" ;;
+  esac
+  case "$c" in
+    ''|*[!0-9]*) c=80 ;;
+  esac
+  if [[ "$c" -lt 20 ]]; then c=80; fi
+  TERM_COLS="$c"
+}
+
+run_extract_with_progress() {
+  local probe_mode="$1"
+  local label="$2"
+  local done_label="$3"
+  local est_kib="$4"
+  local watch_dir="$5"
+  local work_dir="$6"
+  shift 6
+
+  set_progress_mode
+  EXTRACT_LOG="$(mktemp "${TMPDIR:-/tmp}/xcinstall-log.XXXXXX")"
+
+  if [[ "$UI_MODE" == "plain" ]]; then
+    local start_s elapsed time_str size_str sample_kib rc=0
+    start_s="$SECONDS"
+    set +e
+    if [[ "$VERBOSE" -eq 1 ]]; then
+      (cd "$work_dir" && exec "$@")
+    else
+      (cd "$work_dir" && exec "$@") >"$EXTRACT_LOG" 2>&1
+    fi
+    rc=$?
+    set -e
+    elapsed=$((SECONDS - start_s))
+    time_str="$(fmt_time "$elapsed")"
+    if [[ "$rc" -eq 0 ]]; then
+      sample_kib="$(du -sk "$watch_dir" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+      case "$sample_kib" in ''|*[!0-9]*) sample_kib=0 ;; esac
+      size_str="$(fmt_kib "$sample_kib")"
+      ok "${done_label} ${C_DIM}(${size_str}, ${time_str})${C_RESET}"
+      if [[ "$VERBOSE" -eq 1 && -s "$EXTRACT_LOG" ]]; then
+        printf '%s' "$C_DIM"; cat "$EXTRACT_LOG"; printf '%s' "$C_RESET"
+      fi
+    else
+      err "${label} failed (exit ${rc} after ${time_str})"
+      if [[ -s "$EXTRACT_LOG" ]]; then cat "$EXTRACT_LOG" >&2; fi
+    fi
+    rm -f "$EXTRACT_LOG"
+    EXTRACT_LOG=""
+    return "$rc"
+  fi
+
+  if [[ "$UI_MODE" == "gum" ]]; then
+    local start_s elapsed time_str size_str sample_kib rc=0
+    start_s="$SECONDS"
+    set +e
+    gum spin --spinner dot --title "${label}..." -- \
+      bash -c 'cd "$1" && log="$2" && shift 2 && exec "$@" >"$log" 2>&1' \
+      _ "$work_dir" "$EXTRACT_LOG" "$@"
+    rc=$?
+    set -e
+    elapsed=$((SECONDS - start_s))
+    time_str="$(fmt_time "$elapsed")"
+    if [[ "$rc" -eq 0 ]]; then
+      sample_kib="$(du -sk "$watch_dir" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+      case "$sample_kib" in ''|*[!0-9]*) sample_kib=0 ;; esac
+      size_str="$(fmt_kib "$sample_kib")"
+      ok "${done_label} ${C_DIM}(${size_str}, ${time_str})${C_RESET}"
+      if [[ "$VERBOSE" -eq 1 && -s "$EXTRACT_LOG" ]]; then
+        printf '%s' "$C_DIM"; cat "$EXTRACT_LOG"; printf '%s' "$C_RESET"
+      fi
+    else
+      err "${label} failed (exit ${rc} after ${time_str})"
+      if [[ -s "$EXTRACT_LOG" ]]; then cat "$EXTRACT_LOG" >&2; fi
+    fi
+    rm -f "$EXTRACT_LOG"
+    EXTRACT_LOG=""
+    return "$rc"
+  fi
+
+  local fill_ch empty_ch
+  local frames=()
+  if is_utf8; then
+    frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+    fill_ch='█'
+    empty_ch='░'
+  else
+    frames=('|' '/' '-' "\\")
+    fill_ch='#'
+    empty_ch='-'
+  fi
+  local frame_count="${#frames[@]}"
+  local label_len="${#label}"
+
+  local start_avail="" cur_avail="" delta=0 min_bar_kib=1 size_prefix="" wait_label="verifying"
+  local poll_every="$POLL_INTERVAL"
+  if [[ "${EXTRACTOR:-}" == "aea_aa" || "${EXTRACTOR:-}" == "unxip" ]]; then
+    wait_label="starting"
+  fi
+  if [[ "$probe_mode" == "df" ]]; then
+    start_avail="$(df -Pk "$watch_dir" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+    case "$start_avail" in ''|*[!0-9]*) start_avail="" ;; esac
+    min_bar_kib=1024
+    size_prefix="~"
+    poll_every=1
+    DU_OUT=""
+    DU_PID=""
+  else
+    DU_OUT="$(mktemp "${TMPDIR:-/tmp}/xcinstall-du.XXXXXX")"
+    DU_PID=""
+  fi
+
+  (cd "$work_dir" && exec "$@") >"$EXTRACT_LOG" 2>&1 &
+  CHILD_PID=$!
+
+  if command -v tput >/dev/null 2>&1; then
+    tput civis 2>/dev/null || true
+    CURSOR_HIDDEN=1
+  fi
+
+  local start_s now elapsed last_poll cur_kib prev_kib prev_elapsed prev_cols sample_kib frame_idx pct
+  local avg_rate_kib size_str size_disp est_str rate_str time_str bar_width filled empty bar_fill bar_empty spin
+  start_s="$SECONDS"
+  last_poll=$((start_s - poll_every))
+  cur_kib=0
+  prev_kib=-1
+  prev_elapsed=-1
+  prev_cols=-1
+  frame_idx=0
+  size_str="0 B"
+  size_disp="0 B"
+  rate_str="0 KiB/s"
+  time_str="00:00"
+  pct=0
+  bar_fill=""
+  bar_empty=""
+  est_str="$(fmt_kib "$est_kib")"
+  get_term_cols
+  TERM_RESIZED=0
+  trap 'TERM_RESIZED=1' WINCH
+
+  while kill -0 "$CHILD_PID" 2>/dev/null; do
+    now="$SECONDS"
+    elapsed=$((now - start_s))
+    if [[ "$TERM_RESIZED" -eq 1 ]]; then
+      get_term_cols
+      TERM_RESIZED=0
+    fi
+
+    if [[ "$probe_mode" == "df" ]]; then
+      if [[ -n "$start_avail" && $((now - last_poll)) -ge "$poll_every" ]]; then
+        last_poll="$now"
+        cur_avail="$(df -Pk "$watch_dir" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+        case "$cur_avail" in
+          ''|*[!0-9]*) ;;
+          *)
+            delta=$((start_avail - cur_avail))
+            if [[ "$delta" -lt 0 ]]; then delta=0; fi
+            cur_kib="$delta"
+            ;;
+        esac
+      fi
+    else
+      if [[ -n "$DU_PID" ]] && ! kill -0 "$DU_PID" 2>/dev/null; then
+        wait "$DU_PID" 2>/dev/null || true
+        DU_PID=""
+        sample_kib="$(awk 'NR==1 {print $1}' "$DU_OUT" 2>/dev/null || true)"
+        case "$sample_kib" in
+          ''|*[!0-9]*) ;;
+          *) cur_kib="$sample_kib" ;;
+        esac
+      fi
+
+      if [[ -z "$DU_PID" && $((now - last_poll)) -ge "$poll_every" ]]; then
+        last_poll="$now"
+        : >"$DU_OUT"
+        (
+          du -sk "$watch_dir" 2>/dev/null | awk 'NR==1 {print $1}' >"$DU_OUT"
+        ) &
+        DU_PID=$!
+      fi
+    fi
+
+    if [[ "$elapsed" -ne "$prev_elapsed" ]]; then
+      time_str="$(fmt_time "$elapsed")"
+    fi
+
+    spin="${frames[$frame_idx]}"
+    frame_idx=$(( (frame_idx + 1) % frame_count ))
+
+    if [[ "$cur_kib" -lt "$min_bar_kib" ]]; then
+      if [[ "$TERM_COLS" -ge 60 ]]; then
+        printf '\r\033[2K%s%s%s %s  %s0 B / ~%s  %s  %s%s' \
+          "$C_CYAN" "$spin" "$C_RESET" "$label" "$C_DIM" "$est_str" "$wait_label" "$time_str" "$C_RESET"
+      else
+        printf '\r\033[2K%s%s%s %s0 B/~%s  %s  %s%s' \
+          "$C_CYAN" "$spin" "$C_RESET" "$C_DIM" "$est_str" "$wait_label" "$time_str" "$C_RESET"
+      fi
+    else
+      if [[ "$cur_kib" -ne "$prev_kib" || "$elapsed" -ne "$prev_elapsed" || "$TERM_COLS" -ne "$prev_cols" ]]; then
+        size_str="$(fmt_kib "$cur_kib")"
+        size_disp="${size_prefix}${size_str}"
+        if [[ "$elapsed" -gt 0 ]]; then
+          avg_rate_kib=$((cur_kib / elapsed))
+        else
+          avg_rate_kib="$cur_kib"
+        fi
+        rate_str="$(fmt_kib "$avg_rate_kib")/s"
+
+        pct=0
+        if [[ "$est_kib" -gt 0 ]]; then
+          pct=$((cur_kib * 100 / est_kib))
+          if [[ "$pct" -ge 100 ]]; then pct=99; fi
+        fi
+
+        if [[ "$TERM_COLS" -ge 92 ]]; then
+          bar_width=$((TERM_COLS - label_len - 56))
+        elif [[ "$TERM_COLS" -ge 70 ]]; then
+          bar_width=$((TERM_COLS - label_len - 40))
+        else
+          bar_width=0
+        fi
+        if [[ "$bar_width" -gt 0 ]]; then
+          if [[ "$bar_width" -gt 22 ]]; then bar_width=22; fi
+          if [[ "$bar_width" -lt 8 ]]; then bar_width=8; fi
+          filled=$((pct * bar_width / 100))
+          empty=$((bar_width - filled))
+          bar_fill="$(repeat_str "$fill_ch" "$filled")"
+          bar_empty="$(repeat_str "$empty_ch" "$empty")"
+        fi
+        prev_kib="$cur_kib"
+        prev_cols="$TERM_COLS"
+      fi
+
+      if [[ "$TERM_COLS" -ge 92 ]]; then
+        printf '\r\033[2K%s%s%s %s [%s%s%s%s%s%s] %s~%2d%%%s  %s %s/ ~%s  %s  %s%s' \
+          "$C_CYAN" "$spin" "$C_RESET" "$label" \
+          "$C_CYAN" "$bar_fill" "$C_RESET" "$C_DIM" "$bar_empty" "$C_RESET" \
+          "$C_BOLD" "$pct" "$C_RESET" "$size_disp" "$C_DIM" "$est_str" "$rate_str" "$time_str" "$C_RESET"
+      elif [[ "$TERM_COLS" -ge 70 ]]; then
+        printf '\r\033[2K%s%s%s %s [%s%s%s%s%s%s] %s~%2d%%%s %s/~%s %s%s%s' \
+          "$C_CYAN" "$spin" "$C_RESET" "$label" \
+          "$C_CYAN" "$bar_fill" "$C_RESET" "$C_DIM" "$bar_empty" "$C_RESET" \
+          "$C_BOLD" "$pct" "$C_RESET" "$size_disp" "$est_str" "$C_DIM" "$time_str" "$C_RESET"
+      else
+        printf '\r\033[2K%s%s%s %s~%2d%%%s %s/~%s %s%s%s' \
+          "$C_CYAN" "$spin" "$C_RESET" "$C_BOLD" "$pct" "$C_RESET" "$size_disp" "$est_str" "$C_DIM" "$time_str" "$C_RESET"
+      fi
+    fi
+
+    prev_elapsed="$elapsed"
+    sleep 0.15
+  done
+
+  trap - WINCH 2>/dev/null || true
+
+  if [[ -n "$DU_PID" ]]; then
+    stop_pid "$DU_PID" 5
+    DU_PID=""
+  fi
+  if [[ -n "$DU_OUT" && -f "$DU_OUT" ]]; then
+    rm -f "$DU_OUT"
+  fi
+  DU_OUT=""
+
+  local rc=0
+  set +e
+  wait "$CHILD_PID"
+  rc=$?
+  set -e
+  CHILD_PID=""
+
+  elapsed=$((SECONDS - start_s))
+  time_str="$(fmt_time "$elapsed")"
+
+  if [[ "$rc" -eq 0 ]]; then
+    if [[ "$probe_mode" == "df" && "$VERBOSE" -eq 0 && "$cur_kib" -ge "$min_bar_kib" ]]; then
+      size_str="~$(fmt_kib "$cur_kib")"
+    else
+      IN_FINALIZE=1
+      printf '\r\033[2K%sFinalizing size...  %s%s' "$C_DIM" "$time_str" "$C_RESET"
+      sample_kib="$(du -sk "$watch_dir" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+      case "$sample_kib" in ''|*[!0-9]*) ;; *) cur_kib="$sample_kib" ;; esac
+      IN_FINALIZE=0
+      size_str="$(fmt_kib "$cur_kib")"
+    fi
+    restore_cursor
+    printf '\r\033[2K'
+    ok "${done_label} ${C_DIM}(${size_str}, ${time_str})${C_RESET}"
+    if [[ "$VERBOSE" -eq 1 && -s "$EXTRACT_LOG" ]]; then
+      printf '%s' "$C_DIM"; cat "$EXTRACT_LOG"; printf '%s' "$C_RESET"
+    fi
+  else
+    restore_cursor
+    printf '\r\033[2K'
+    err "${label} failed (exit ${rc} after ${time_str})"
+    if [[ -s "$EXTRACT_LOG" ]]; then cat "$EXTRACT_LOG" >&2; fi
+  fi
+
+  rm -f "$EXTRACT_LOG"
+  EXTRACT_LOG=""
+  return "$rc"
+}
+
+# =============================================================================
+# 1. Validate Input & Archive Format
+# =============================================================================
+[[ -f "$ARCHIVE_INPUT" ]] || die "File not found: $ARCHIVE_INPUT"
+[[ -w "$APPS_DIR" ]] || die "$APPS_DIR is not writable by $(id -un). Run from an admin account."
+
+ARCHIVE_ABS_PATH="$(resolve_path "$ARCHIVE_INPUT")"
+ARCHIVE_NAME="$(basename "$ARCHIVE_ABS_PATH")"
+ARCHIVE_EXT=""
+case "$ARCHIVE_NAME" in
+  *.*) ARCHIVE_EXT="$(to_lower "${ARCHIVE_NAME##*.}")" ;;
+esac
+
+ARCHIVE_BYTES="$(stat -Lf '%z' "$ARCHIVE_ABS_PATH")"
+ARCHIVE_KIB=$((ARCHIVE_BYTES / 1024))
+DETECTED_FORMAT="$(detect_format "$ARCHIVE_ABS_PATH")"
+EXTRACTOR=""
+RESOLVED_UNXIP=""
+
+case "$DETECTED_FORMAT" in
+  aea)
+    if [[ "$ARCHIVE_EXT" != "aea" ]]; then
+      warn "extension mismatch (${ARCHIVE_EXT:+.$ARCHIVE_EXT}${ARCHIVE_EXT:-none}); magic bytes match AEA1 (.aea)."
+    fi
+    if [[ "$SKIP_VERIFY" == "1" ]]; then
+      AEA_BIN="$(command -v aea 2>/dev/null || echo /usr/bin/aea)"
+      AA_BIN="$(command -v aa 2>/dev/null || echo /usr/bin/aa)"
+      [[ -x "$AEA_BIN" ]] || die "aea not found (required for --skip-verify)."
+      [[ -x "$AA_BIN" ]] || die "aa not found (required for --skip-verify)."
+      EXTRACTOR="aea_aa"
+    else
+      [[ -x "$ARCHIVEUTIL_BIN" ]] || die "archiveutil not found at: $ARCHIVEUTIL_BIN"
+      EXTRACTOR="archiveutil"
+    fi
+    ;;
+  xip)
+    if [[ "$ARCHIVE_EXT" == "pkg" ]]; then
+      die "file is a .pkg installer (xar! magic bytes), not an Xcode .xip."
+    fi
+    if [[ "$ARCHIVE_EXT" != "xip" ]]; then
+      warn "extension mismatch (${ARCHIVE_EXT:+.$ARCHIVE_EXT}${ARCHIVE_EXT:-none}); magic bytes match xar! (.xip)."
+    fi
+    RESOLVED_UNXIP="$(resolve_unxip_bin)"
+    if [[ -n "$RESOLVED_UNXIP" && -x "$RESOLVED_UNXIP" ]]; then
+      EXTRACTOR="unxip"
+    elif [[ "$USE_SYSTEM_XIP_FALLBACK" == "1" && -x /usr/bin/xip ]]; then
+      EXTRACTOR="system_xip"
+    else
+      die "unxip not found. Install unxip, pass --unxip <path>, or pass --system-xip."
+    fi
+    ;;
+  raw_aa:*)
+    die "file is a raw Apple Archive (${DETECTED_FORMAT#*:}), not an .aea wrapper. Use 'aa extract'."
+    ;;
+  raw_pbzx:*)
+    die "file is a raw pbzx payload (${DETECTED_FORMAT#*:}), not a full .xip archive."
+    ;;
+  *)
+    die "unrecognized magic bytes (${DETECTED_FORMAT#*:}) in: $ARCHIVE_ABS_PATH"
+    ;;
+esac
+
+# =============================================================================
+# 2. Inspect Existing /Applications/Xcode.app
+# =============================================================================
+if [[ -L "$LINK_PATH" ]]; then
+  LINK_STATE="symlink"
+  RAW_TARGET="$(readlink "$LINK_PATH")"
+  RESOLVED_TARGET="$(resolve_path "$LINK_PATH")"
+  if [[ -d "$RESOLVED_TARGET" ]]; then
+    inspect_xcode_bundle "$RESOLVED_TARGET"
+    EXISTING_SHORT_VER="$XCODE_SHORT_VER"
+    EXISTING_BUILD_VER="$XCODE_BUILD_VER"
+    EXISTING_LICENSE_TYPE="$XCODE_LICENSE_TYPE"
+  fi
+elif [[ -e "$LINK_PATH" ]]; then
+  LINK_STATE="real"
+  inspect_xcode_bundle "$LINK_PATH"
+  EXISTING_SHORT_VER="$XCODE_SHORT_VER"
+  EXISTING_BUILD_VER="$XCODE_BUILD_VER"
+  EXISTING_LICENSE_TYPE="$XCODE_LICENSE_TYPE"
+  EXISTING_IS_MAS="$XCODE_IS_MAS"
+  EXISTING_DEFAULT="$XCODE_SUGGESTED_LABEL"
+  EXISTING_OWNER="$(stat -f '%Su:%Sg' "$LINK_PATH" 2>/dev/null || echo unknown)"
+  EXISTING_USER="${EXISTING_OWNER%%:*}"
+else
+  LINK_STATE="missing"
+fi
+
+# =============================================================================
+# 3. Missing-Option Check (--non-interactive) & Minimal Interactive Prompts
+# =============================================================================
+ASKED_ANY=0
+GUESSED_LABEL="$(guess_label_from_filename "$ARCHIVE_NAME")"
+
+# Pre-check hard conflicts
+if [[ "$LINK_STATE" == "real" && "$EXISTING_DECIDED" -eq 1 && "$EXISTING_ACTION" == "keep" && "$SYMLINK_DECIDED" -eq 1 && "$SYMLINK_ACTION" == "yes" ]]; then
+  die "cannot combine --existing keep with --symlink when $LINK_PATH is a real app bundle."
+fi
+
+# Strictly collect missing flags when non-interactive (or stdin isn't a TTY)
+if ! is_interactive; then
+  MISSING_FLAGS=""
+  add_missing() {
+    MISSING_FLAGS="${MISSING_FLAGS}  $1\n"
+  }
+
+  if [[ "$VERSION_LABEL" == "ask" ]]; then
+    add_missing "--label <name|auto>"
+  fi
+
+  if [[ "$LINK_STATE" == "real" ]]; then
+    if [[ "$EXISTING_DECIDED" -eq 0 ]]; then
+      if [[ "$SYMLINK_DECIDED" -eq 1 && "$SYMLINK_ACTION" == "no" ]]; then
+        EXISTING_ACTION="keep"
+        EXISTING_DECIDED=1
+      elif [[ "$SYMLINK_DECIDED" -eq 1 && "$SYMLINK_ACTION" == "yes" ]]; then
+        add_missing "--existing <rename|trash>  (required for --symlink over real Xcode.app)"
+      else
+        add_missing "--existing <rename|trash|keep>"
+      fi
+    fi
+    if [[ "$EXISTING_DECIDED" -eq 1 && "$EXISTING_ACTION" == "rename" && "$BACKUP_DECIDED" -eq 0 ]]; then
+      add_missing "--backup-label <name|auto>"
+    fi
+  elif [[ "$LINK_STATE" == "symlink" ]]; then
+    if [[ "$VERSION_LABEL" != "ask" && "$VERSION_LABEL" != "auto" && "$RESOLVED_TARGET" == "${APPS_DIR}/Xcode-${VERSION_LABEL}.app" ]]; then
+      SYMLINK_ACTION="already"
+      SYMLINK_DECIDED=1
+    elif [[ "$SYMLINK_DECIDED" -eq 0 ]]; then
+      add_missing "--symlink | --no-symlink"
+    fi
+  else
+    if [[ "$SYMLINK_DECIDED" -eq 0 ]]; then
+      add_missing "--symlink | --no-symlink"
+    fi
+  fi
+
+  if [[ "$ACTIVATE_DECIDED" -eq 0 ]]; then
+    add_missing "--activate | --no-activate"
+  fi
+
+  if [[ -n "$MISSING_FLAGS" ]]; then
+    err "Missing required option(s) for non-interactive mode:"
+    printf '%b' "$MISSING_FLAGS" >&2
+    printf '%sTip: pass those flags now, or save defaults once with '\''xcinstall --set-default ...'\''.%s\n' "$E_DIM" "$E_RESET" >&2
+    exit 1
+  fi
+fi
+
+# --- Interactive prompt: label (only if still 'ask') ---
+if [[ "$VERSION_LABEL" == "ask" ]]; then
+  ASKED_ANY=1
+  printf '%sDestination:%s %s/Xcode-<label>.app\n' "$C_BOLD" "$C_RESET" "$APPS_DIR"
+  if [[ -n "$GUESSED_LABEL" ]]; then
+    if [[ -e "${APPS_DIR}/Xcode-${GUESSED_LABEL}.app" || -L "${APPS_DIR}/Xcode-${GUESSED_LABEL}.app" ]]; then
+      warn "${APPS_DIR}/Xcode-${GUESSED_LABEL}.app already exists."
+      read -r -p "Label, or Enter for [auto]: " INPUT_LABEL
+      VERSION_LABEL="${INPUT_LABEL:-auto}"
+    else
+      read -r -p "Label ('auto' reads plist), or Enter for [${GUESSED_LABEL}]: " INPUT_LABEL
+      VERSION_LABEL="${INPUT_LABEL:-$GUESSED_LABEL}"
+    fi
+  else
+    read -r -p "Label, or Enter for [auto]: " INPUT_LABEL
+    VERSION_LABEL="${INPUT_LABEL:-auto}"
+  fi
+fi
+
+if [[ "$VERSION_LABEL" != "auto" ]]; then
+  while ! is_valid_label "$VERSION_LABEL"; do
+    is_interactive || die "invalid label '$VERSION_LABEL'."
+    ASKED_ANY=1
+    err "label cannot be empty or contain '/', '.', or '..'."
+    read -r -p "Label (or 'auto'): " VERSION_LABEL
+    if [[ "$VERSION_LABEL" == "auto" ]]; then break; fi
+  done
+fi
+
+if [[ "$VERSION_LABEL" != "auto" ]]; then
+  DEST_APP="${APPS_DIR}/Xcode-${VERSION_LABEL}.app"
+  while [[ -e "$DEST_APP" || -L "$DEST_APP" ]]; do
+    is_interactive || die "$DEST_APP already exists. Pick a different --label."
+    ASKED_ANY=1
+    warn "$DEST_APP already exists."
+    read -r -p "Different label (Enter to cancel): " ALT_LABEL
+    if [[ -z "$ALT_LABEL" ]]; then exit 0; fi
+    if [[ "$ALT_LABEL" == "auto" ]]; then VERSION_LABEL="auto"; break; fi
+    if ! is_valid_label "$ALT_LABEL"; then err "invalid label."; continue; fi
+    VERSION_LABEL="$ALT_LABEL"
+    DEST_APP="${APPS_DIR}/Xcode-${VERSION_LABEL}.app"
+  done
+fi
+
+# --- Existing bundle & symlink decisions ---
+if [[ "$LINK_STATE" == "symlink" ]]; then
+  if [[ "$EXISTING_SET" -eq 1 && "$EXISTING_ACTION" != "keep" && "$VERBOSE" -eq 1 ]]; then
+    warn "--existing $EXISTING_ACTION ignored (Xcode.app is already a symlink)."
+  fi
+  if [[ "$VERSION_LABEL" != "auto" && "$RESOLVED_TARGET" == "${APPS_DIR}/Xcode-${VERSION_LABEL}.app" ]]; then
+    SYMLINK_ACTION="already"
+    SYMLINK_DECIDED=1
+  elif [[ "$SYMLINK_DECIDED" -eq 0 ]]; then
+    ASKED_ANY=1
+    if [[ -d "$RESOLVED_TARGET" ]]; then
+      printf '%sExisting symlink:%s %s -> %s %s(%s, %s)%s\n' \
+        "$C_BOLD" "$C_RESET" "$LINK_PATH" "$RAW_TARGET" "$C_DIM" "$EXISTING_SHORT_VER" "$EXISTING_BUILD_VER" "$C_RESET"
+    else
+      warn "$LINK_PATH is a broken symlink -> $RAW_TARGET"
+    fi
+    read -r -p "Repoint $LINK_PATH to new install? [y/N] (Enter = no): " ANS
+    case "$ANS" in [yY]|[yY][eE][sS]) SYMLINK_ACTION="yes" ;; *) SYMLINK_ACTION="no" ;; esac
+  fi
+
+elif [[ "$LINK_STATE" == "missing" ]]; then
+  if [[ "$EXISTING_SET" -eq 1 && "$EXISTING_ACTION" != "keep" && "$VERBOSE" -eq 1 ]]; then
+    warn "--existing $EXISTING_ACTION ignored (Xcode.app does not exist)."
+  fi
+  if [[ "$SYMLINK_DECIDED" -eq 0 ]]; then
+    ASKED_ANY=1
+    read -r -p "Create symlink $LINK_PATH -> new install? [y/N] (Enter = no): " ANS
+    case "$ANS" in [yY]|[yY][eE][sS]) SYMLINK_ACTION="yes" ;; *) SYMLINK_ACTION="no" ;; esac
+  fi
+
+else
+  # LINK_STATE == "real"
+  if [[ "$EXISTING_DECIDED" -eq 0 ]]; then
+    if [[ "$SYMLINK_DECIDED" -eq 1 && "$SYMLINK_ACTION" == "no" ]]; then
+      EXISTING_ACTION="keep"
+    else
+      ASKED_ANY=1
+      printf '%sExisting app:%s %s %s(Xcode %s, %s, %s, %s)%s\n' \
+        "$C_BOLD" "$C_RESET" "$LINK_PATH" "$C_DIM" "$EXISTING_SHORT_VER" "$EXISTING_BUILD_VER" "$EXISTING_LICENSE_TYPE" "$EXISTING_OWNER" "$C_RESET"
+      if [[ "$EXISTING_IS_MAS" -eq 1 ]]; then
+        warn "Mac App Store install: replacing with a symlink stops App Store auto-updates."
+      fi
+      if [[ "$SYMLINK_DECIDED" -eq 1 && "$SYMLINK_ACTION" == "yes" ]]; then
+        echo "  1) Rename to Xcode-${EXISTING_DEFAULT}.app"
+        echo "  2) Move to Trash (~/.Trash)"
+        read -r -p "Choose 1 or 2 (Enter = 1): " CHOICE
+        case "${CHOICE:-1}" in 2) EXISTING_ACTION="trash" ;; *) EXISTING_ACTION="rename" ;; esac
+      else
+        echo "  1) Rename to Xcode-${EXISTING_DEFAULT}.app, then symlink"
+        echo "  2) Move to Trash (~/.Trash), then symlink"
+        echo "  3) Leave untouched"
+        read -r -p "Choose 1, 2, or 3 (Enter = 3): " CHOICE
+        case "${CHOICE:-3}" in
+          1) EXISTING_ACTION="rename" ;;
+          2) EXISTING_ACTION="trash" ;;
+          *) EXISTING_ACTION="keep" ;;
+        esac
+      fi
+    fi
+  fi
+
+  if [[ "$SYMLINK_DECIDED" -eq 0 ]]; then
+    case "$EXISTING_ACTION" in
+      rename|trash) SYMLINK_ACTION="yes" ;;
+      keep) SYMLINK_ACTION="no" ;;
+    esac
+  fi
+
+  if [[ "$EXISTING_ACTION" == "rename" ]]; then
+    if [[ "$BACKUP_DECIDED" -eq 0 ]]; then
+      ASKED_ANY=1
+      read -r -p "Backup label for existing Xcode.app, or Enter for [${EXISTING_DEFAULT}]: " BACKUP_INPUT
+      BACKUP_LABEL="${BACKUP_INPUT:-$EXISTING_DEFAULT}"
+    elif [[ "$BACKUP_LABEL" == "auto" ]]; then
+      BACKUP_LABEL="$EXISTING_DEFAULT"
+    fi
+
+    while ! is_valid_label "$BACKUP_LABEL"; do
+      is_interactive || die "invalid --backup-label '$BACKUP_LABEL'."
+      ASKED_ANY=1
+      err "invalid backup label '$BACKUP_LABEL'."
+      read -r -p "Backup label: " BACKUP_LABEL
+    done
+
+    BACKUP_APP="${APPS_DIR}/Xcode-${BACKUP_LABEL}.app"
+    while [[ -e "$BACKUP_APP" || -L "$BACKUP_APP" || ( "$VERSION_LABEL" != "auto" && "$BACKUP_LABEL" == "$VERSION_LABEL" ) ]]; do
+      if ! is_interactive; then
+        if [[ "$VERSION_LABEL" != "auto" && "$BACKUP_LABEL" == "$VERSION_LABEL" ]]; then
+          die "--backup-label '$BACKUP_LABEL' conflicts with --label '$VERSION_LABEL'."
+        fi
+        die "$BACKUP_APP already exists. Pass a different --backup-label."
+      fi
+      ASKED_ANY=1
+      if [[ "$VERSION_LABEL" != "auto" && "$BACKUP_LABEL" == "$VERSION_LABEL" ]]; then
+        warn "backup label matches destination label '$VERSION_LABEL'."
+      else
+        warn "$BACKUP_APP already exists."
+      fi
+      ALT_DEFAULT="${BACKUP_LABEL}-${EXISTING_BUILD_VER}"
+      if [[ "$EXISTING_BUILD_VER" == "unknown" || -e "${APPS_DIR}/Xcode-${ALT_DEFAULT}.app" || -L "${APPS_DIR}/Xcode-${ALT_DEFAULT}.app" || ( "$VERSION_LABEL" != "auto" && "$ALT_DEFAULT" == "$VERSION_LABEL" ) ]]; then
+        ALT_DEFAULT="${BACKUP_LABEL}-$(date +%Y%m%d-%H%M%S)"
+      fi
+      read -r -p "Different backup label, or Enter for [${ALT_DEFAULT}]: " ALT_BACKUP
+      BACKUP_LABEL="${ALT_BACKUP:-$ALT_DEFAULT}"
+      if ! is_valid_label "$BACKUP_LABEL"; then err "invalid label."; continue; fi
+      BACKUP_APP="${APPS_DIR}/Xcode-${BACKUP_LABEL}.app"
+    done
+  elif [[ "$EXISTING_ACTION" == "trash" ]]; then
+    if [[ "$EXISTING_USER" == "root" ]]; then
+      warn "Existing bundle is owned by root; Trash may require sudo to empty."
+    fi
+    TRASH_DEST="${HOME}/.Trash/Xcode-${EXISTING_DEFAULT}.app"
+    if [[ -e "$TRASH_DEST" || -L "$TRASH_DEST" ]]; then
+      TRASH_DEST="${HOME}/.Trash/Xcode-${EXISTING_DEFAULT}-$(date +%Y%m%d-%H%M%S).app"
+    fi
+  fi
+fi
+
+# --- Activation decision ---
+if [[ "$SYMLINK_ACTION" == "yes" || "$SYMLINK_ACTION" == "already" ]]; then
+  ACTIVE_PREVIEW="$LINK_PATH"
+elif [[ "$VERSION_LABEL" != "auto" ]]; then
+  ACTIVE_PREVIEW="${APPS_DIR}/Xcode-${VERSION_LABEL}.app"
+else
+  ACTIVE_PREVIEW="${APPS_DIR}/Xcode-<detected>.app"
+fi
+
+if [[ "$ACTIVATE_DECIDED" -eq 0 ]]; then
+  ASKED_ANY=1
+  read -r -p "Activate $ACTIVE_PREVIEW after install? [y/N] (Enter = no): " ACT_ANS
+  case "$ACT_ANS" in [yY]|[yY][eE][sS]) ACTIVATE_ACTION="yes" ;; *) ACTIVATE_ACTION="no" ;; esac
+fi
+
+# --- Quarantine cleanup decision ---
+NEED_XATTR_CLEAN=1
+if [[ "$CLEAN_XATTR_MODE" == "never" ]]; then
+  NEED_XATTR_CLEAN=0
+elif [[ "$CLEAN_XATTR_MODE" == "auto" && ( "$EXTRACTOR" == "unxip" || "$EXTRACTOR" == "aea_aa" ) ]]; then
+  NEED_XATTR_CLEAN=0
+fi
+
+# --- Compact plan / header ---
+TARGET_PREVIEW="Xcode-<auto>.app"
+if [[ "$VERSION_LABEL" != "auto" ]]; then
+  TARGET_PREVIEW="Xcode-${VERSION_LABEL}.app"
+fi
+
+EXTRACTOR_LABEL="$(extractor_display_name "$EXTRACTOR")"
+if [[ "$ASKED_ANY" -eq 1 || "$VERBOSE" -eq 1 ]]; then
+  printf '\n%s%sPlan%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
+  printf '  %s%-9s%s %s %s(%s, %s, %s)%s\n' "$C_DIM" "Archive" "$C_RESET" "$ARCHIVE_NAME" "$C_DIM" "$DETECTED_FORMAT" "$(fmt_kib "$ARCHIVE_KIB")" "$EXTRACTOR_LABEL" "$C_RESET"
+  printf '  %s%-9s%s %s/%s\n' "$C_DIM" "Target" "$C_RESET" "$APPS_DIR" "$TARGET_PREVIEW"
+  if [[ "$LINK_STATE" == "real" ]]; then
+    case "$EXISTING_ACTION" in
+      rename) printf '  %s%-9s%s rename Xcode.app (%s) -> %s\n' "$C_DIM" "Existing" "$C_RESET" "$EXISTING_SHORT_VER" "$(basename "$BACKUP_APP")" ;;
+      trash)  printf '  %s%-9s%s trash Xcode.app (%s) -> %s\n' "$C_DIM" "Existing" "$C_RESET" "$EXISTING_SHORT_VER" "$TRASH_DEST" ;;
+      keep)   printf '  %s%-9s%s keep Xcode.app (%s)\n' "$C_DIM" "Existing" "$C_RESET" "$EXISTING_SHORT_VER" ;;
+    esac
+  fi
+  case "$SYMLINK_ACTION" in
+    yes)     printf '  %s%-9s%s %s -> %s/%s\n' "$C_DIM" "Symlink" "$C_RESET" "$LINK_PATH" "$APPS_DIR" "$TARGET_PREVIEW" ;;
+    already) printf '  %s%-9s%s already points to target\n' "$C_DIM" "Symlink" "$C_RESET" ;;
+    no)      printf '  %s%-9s%s unchanged\n' "$C_DIM" "Symlink" "$C_RESET" ;;
+  esac
+  if [[ "$VERBOSE" -eq 1 ]]; then
+    if [[ "$NEED_XATTR_CLEAN" -eq 1 ]]; then
+      printf '  %s%-9s%s strip com.apple.quarantine\n' "$C_DIM" "Xattr" "$C_RESET"
+    else
+      printf '  %s%-9s%s skip\n' "$C_DIM" "Xattr" "$C_RESET"
+    fi
+  fi
+  printf '  %s%-9s%s %s\n' "$C_DIM" "Activate" "$C_RESET" "$ACTIVATE_ACTION"
+else
+  printf '%s%sxcinstall%s %s %s-> %s (%s, %s, %s)%s\n' \
+    "$C_BOLD" "$C_CYAN" "$C_RESET" "$ARCHIVE_NAME" "$C_DIM" "$TARGET_PREVIEW" "$DETECTED_FORMAT" "$(fmt_kib "$ARCHIVE_KIB")" "$EXTRACTOR_LABEL" "$C_RESET"
+fi
+
+if [[ "$ASKED_ANY" -eq 1 ]] && is_interactive; then
+  if [[ "$EXTRACTOR" == "aea_aa" ]]; then
+    warn "Skipping Apple certificate chain verification (--skip-verify); key is read from the archive header."
+  fi
+  read -r -p "Proceed? [Y/n] (Enter = yes): " GO_ANS
+  case "$GO_ANS" in
+    ""|[yY]|[yY][eE][sS]) ;;
+    *) echo "Cancelled."; exit 0 ;;
+  esac
+elif [[ "$EXTRACTOR" == "aea_aa" ]]; then
+  warn "Skipping Apple certificate chain verification (--skip-verify); key is read from the archive header."
+fi
+
+# =============================================================================
+# 4. Extract into Staging Folder Inside /Applications
+# =============================================================================
+case "$EXTRACTOR" in
+  unxip) EST_KIB=$((ARCHIVE_KIB * 176 / 100)) ;;
+  *)     EST_KIB=$((ARCHIVE_KIB * 193 / 100)) ;;
+esac
+
+FREE_KIB="$(df -Pk "$APPS_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+case "$FREE_KIB" in
+  ''|*[!0-9]*) ;;
+  *)
+    REQ_KIB=$((EST_KIB + 1048576))
+    if [[ "$FREE_KIB" -lt "$REQ_KIB" ]]; then
+      die "Not enough free disk space in ${APPS_DIR}: $(fmt_kib "$FREE_KIB") available, need at least ~$(fmt_kib "$REQ_KIB")."
+    fi
+    ;;
+esac
+
+STAGE_DIR="$(mktemp -d "${APPS_DIR}/.xcode-extract.XXXXXX")"
+vlog "Staging: $STAGE_DIR"
+
+case "$EXTRACTOR" in
+  archiveutil)
+    EXTRACT_INPUT="$ARCHIVE_ABS_PATH"
+    if [[ "$CLEAN_XATTR_MODE" != "never" ]] && xattr -p com.apple.quarantine "$ARCHIVE_ABS_PATH" >/dev/null 2>&1; then
+      AEA_WORK_DIR="$(mktemp -d "${APPS_DIR}/.xcinstall-aea.XXXXXX")"
+      AEA_CLONE="${AEA_WORK_DIR}/$(basename "$ARCHIVE_ABS_PATH")"
+      if cp -c "$ARCHIVE_ABS_PATH" "$AEA_CLONE" 2>/dev/null && xattr -d com.apple.quarantine "$AEA_CLONE" 2>/dev/null; then
+        EXTRACT_INPUT="$AEA_CLONE"
+        if [[ "$CLEAN_XATTR_MODE" == "auto" ]]; then
+          NEED_XATTR_CLEAN=0
+        fi
+        vlog "Using unquarantined APFS clone to skip post-extract xattr pass."
+      else
+        rm -rf "$AEA_WORK_DIR"
+        AEA_WORK_DIR=""
+      fi
+    fi
+    run_extract_with_progress df "Extracting AEA" "Extracted AEA" "$EST_KIB" "$STAGE_DIR" "$STAGE_DIR" \
+      "$ARCHIVEUTIL_BIN" extractXcodeAEA "$EXTRACT_INPUT"
+    if [[ -n "$AEA_WORK_DIR" ]]; then
+      rm -rf "$AEA_WORK_DIR"
+      AEA_WORK_DIR=""
+    fi
+    ;;
+  aea_aa)
+    AEA_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/xcinstall-aea.XXXXXX")"
+    AEA_CHAIN="${AEA_WORK_DIR}/chain.pem"
+    AEA_PUB="${AEA_WORK_DIR}/pub.pem"
+    AEA_FIFO="${AEA_WORK_DIR}/stream.fifo"
+    extract_aea_pubkey "$ARCHIVE_ABS_PATH" "$AEA_CHAIN" "$AEA_PUB"
+    mkfifo "$AEA_FIFO"
+    run_extract_with_progress df "Extracting AEA" "Extracted AEA" "$EST_KIB" "$STAGE_DIR" "$STAGE_DIR" \
+      bash -c '
+        fifo="$1"; aea_bin="$2"; archive="$3"; pub="$4"; aa_bin="$5"; stage="$6"
+        "$aea_bin" decrypt -i "$archive" -sign-pub "$pub" >"$fifo" &
+        p1=$!
+        "$aa_bin" extract -d "$stage" <"$fifo" &
+        p2=$!
+        trap "kill -TERM $p1 $p2 2>/dev/null || true" TERM INT
+        r1=0; r2=0
+        wait "$p1" || r1=$?
+        if [[ "$r1" -ne 0 ]]; then
+          kill -TERM "$p2" 2>/dev/null || true
+        fi
+        wait "$p2" || r2=$?
+        if [[ "$r2" -ne 0 && ( "$r1" -eq 0 || "$r1" -eq 141 ) ]]; then exit "$r2"; fi
+        exit "$r1"
+      ' _ "$AEA_FIFO" "$AEA_BIN" "$ARCHIVE_ABS_PATH" "$AEA_PUB" "$AA_BIN" "$STAGE_DIR"
+    rm -rf "$AEA_WORK_DIR"
+    AEA_WORK_DIR=""
+    ;;
+  unxip)
+    UNXIP_HELP="$("$RESOLVED_UNXIP" --help 2>&1 || true)"
+    UNXIP_CMD=("$RESOLVED_UNXIP")
+    case "$UNXIP_HELP" in *"--statistics"*|*"-s"*) UNXIP_CMD+=("-s") ;; esac
+    UNXIP_CMD+=("$ARCHIVE_ABS_PATH")
+    case "$UNXIP_HELP" in *"[output]"*) UNXIP_CMD+=("$STAGE_DIR") ;; esac
+    run_extract_with_progress du "Extracting XIP" "Extracted XIP" "$EST_KIB" "$STAGE_DIR" "$STAGE_DIR" \
+      "${UNXIP_CMD[@]}"
+    ;;
+  system_xip)
+    run_extract_with_progress du "Extracting XIP" "Extracted XIP" "$EST_KIB" "$STAGE_DIR" "$STAGE_DIR" \
+      /usr/bin/xip --expand "$ARCHIVE_ABS_PATH"
+    ;;
+esac
+
+EXTRACTED_APP=""
+APP_COUNT=0
+for candidate in "$STAGE_DIR"/*.app; do
+  if [[ -d "$candidate" && ! -L "$candidate" ]]; then
+    EXTRACTED_APP="$candidate"
+    APP_COUNT=$((APP_COUNT + 1))
+  fi
+done
+
+[[ "$APP_COUNT" -gt 0 ]] || die "no .app bundle found in $STAGE_DIR after extraction."
+if [[ "$APP_COUNT" -gt 1 ]]; then
+  warn "found ${APP_COUNT} .app bundles; using $(basename "$EXTRACTED_APP")."
+fi
+
+inspect_xcode_bundle "$EXTRACTED_APP"
+if [[ "$VERSION_LABEL" == "auto" ]]; then
+  VERSION_LABEL="$XCODE_SUGGESTED_LABEL"
+fi
+
+DEST_APP="${APPS_DIR}/Xcode-${VERSION_LABEL}.app"
+while [[ -e "$DEST_APP" || -L "$DEST_APP" || ( -n "$BACKUP_APP" && "$DEST_APP" == "$BACKUP_APP" ) ]]; do
+  if ! is_interactive; then
+    PRESERVE_STAGE=1
+    if [[ -n "$BACKUP_APP" && "$DEST_APP" == "$BACKUP_APP" ]]; then
+      die "destination $DEST_APP collides with backup path $BACKUP_APP. Pass --label or --backup-label."
+    fi
+    die "destination $DEST_APP already exists. Pass a different --label."
+  fi
+  warn "$DEST_APP collides with an existing bundle or backup path."
+  read -r -p "Different label (Enter to cancel and remove staging): " ALT_LABEL
+  if [[ -z "$ALT_LABEL" ]]; then exit 1; fi
+  if ! is_valid_label "$ALT_LABEL"; then err "invalid label."; continue; fi
+  VERSION_LABEL="$ALT_LABEL"
+  DEST_APP="${APPS_DIR}/Xcode-${VERSION_LABEL}.app"
+done
+
+if ! run_maybe_sudo mv "$EXTRACTED_APP" "$DEST_APP"; then
+  PRESERVE_STAGE=1
+  die "failed to move extracted bundle to $DEST_APP."
+fi
+ok "Installed ${C_BOLD}${DEST_APP}${C_RESET} ${C_DIM}(${XCODE_SHORT_VER}, ${XCODE_BUILD_VER}, ${XCODE_LICENSE_TYPE})${C_RESET}"
+
+# =============================================================================
+# 5. Quarantine Cleanup
+# =============================================================================
+if [[ "$NEED_XATTR_CLEAN" -eq 1 ]]; then
+  strip_quarantine "$DEST_APP"
+else
+  vlog "Quarantine strip skipped."
+fi
+
+# =============================================================================
+# 6. Apply Existing Bundle & Symlink Decisions
+# =============================================================================
+SYMLINK_UPDATED="false"
+SYMLINK_FAILED="false"
+
+if [[ "$LINK_STATE" == "symlink" && "$SYMLINK_ACTION" == "yes" ]]; then
+  if [[ "$RESOLVED_TARGET" == "$DEST_APP" ]]; then
+    SYMLINK_ACTION="already"
+    vlog "$LINK_PATH already points to $DEST_APP."
+  elif run_maybe_sudo ln -sfn "$DEST_APP" "$LINK_PATH"; then
+    SYMLINK_UPDATED="true"
+    ok "Symlinked ${LINK_PATH} -> ${DEST_APP}"
+  else
+    SYMLINK_FAILED="true"
+    warn "failed to repoint $LINK_PATH -> $DEST_APP."
+  fi
+elif [[ "$LINK_STATE" == "missing" && "$SYMLINK_ACTION" == "yes" ]]; then
+  if run_maybe_sudo ln -s "$DEST_APP" "$LINK_PATH"; then
+    SYMLINK_UPDATED="true"
+    ok "Symlinked ${LINK_PATH} -> ${DEST_APP}"
+  else
+    SYMLINK_FAILED="true"
+    warn "failed to create symlink $LINK_PATH -> $DEST_APP."
+  fi
+elif [[ "$LINK_STATE" == "real" ]]; then
+  case "$EXISTING_ACTION" in
+    rename)
+      run_maybe_sudo mv "$LINK_PATH" "$BACKUP_APP"
+      ok "Renamed Xcode.app -> $(basename "$BACKUP_APP")"
+      if [[ "$SYMLINK_ACTION" == "yes" ]]; then
+        if run_maybe_sudo ln -s "$DEST_APP" "$LINK_PATH"; then
+          SYMLINK_UPDATED="true"
+          ok "Symlinked ${LINK_PATH} -> ${DEST_APP}"
+        else
+          SYMLINK_FAILED="true"
+          warn "renamed old bundle to $BACKUP_APP, but failed to symlink $LINK_PATH."
+        fi
+      fi
+      ;;
+    trash)
+      run_maybe_sudo mv "$LINK_PATH" "$TRASH_DEST"
+      ok "Trashed Xcode.app -> $TRASH_DEST"
+      if [[ "$SYMLINK_ACTION" == "yes" ]]; then
+        if run_maybe_sudo ln -s "$DEST_APP" "$LINK_PATH"; then
+          SYMLINK_UPDATED="true"
+          ok "Symlinked ${LINK_PATH} -> ${DEST_APP}"
+        else
+          SYMLINK_FAILED="true"
+          warn "trashed old bundle, but failed to symlink $LINK_PATH."
+        fi
+      fi
+      ;;
+    keep)
+      vlog "Kept existing $LINK_PATH."
+      ;;
+  esac
+fi
+
+# =============================================================================
+# 7. Activation
+# =============================================================================
+if [[ "$SYMLINK_UPDATED" == "true" || "$SYMLINK_ACTION" == "already" ]]; then
+  ACTIVE_TARGET="$LINK_PATH"
+else
+  ACTIVE_TARGET="$DEST_APP"
+fi
+
+if [[ "$ACTIVATE_ACTION" == "yes" ]]; then
+  if [[ "$SYMLINK_FAILED" == "true" ]]; then
+    warn "Skipping activation because symlink failed. Run: sudo xcode-select -s \"$DEST_APP\""
+  else
+    run_as_root xcode-select -s "$ACTIVE_TARGET"
+    run_as_root xcodebuild -license accept
+    run_as_root xcodebuild -runFirstLaunch
+    VER_LINE="$(xcodebuild -version 2>/dev/null | awk '
+      /^Xcode / { v=$2 }
+      /^Build version / { b=$3 }
+      END {
+        if (v != "" && b != "") printf "%s, %s", v, b;
+        else if (v != "") printf "%s", v;
+      }' || true)"
+    ok "Activated ${ACTIVE_TARGET} ${C_DIM}(${VER_LINE:-ready})${C_RESET}"
+  fi
+else
+  printf '  %sActivate later: sudo xcode-select -s "%s" && sudo xcodebuild -license accept && sudo xcodebuild -runFirstLaunch%s\n' \
+    "$C_DIM" "$ACTIVE_TARGET" "$C_RESET"
+fi

@@ -48,6 +48,7 @@ let package = Package(
 				"README.md",
 				"release.sh",
 				"Makefile",
+				"scripts",
 			],
 			sources: ["unxip.swift"]
 		),
